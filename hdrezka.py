@@ -1075,9 +1075,10 @@ def default_download_dir():
 
 def build_parser():
     p = argparse.ArgumentParser(
-        description="Завантажувач фільмів/серіалів з HDrezka (Synology DSM, "
-                    "лише stdlib Python).",
+        description="Інтерактивний консольний завантажувач фільмів/серіалів "
+                    "з HDrezka (Synology DSM, лише stdlib Python).",
         epilog="Приклади:\n"
+               "  hdrezka.py\n"
                "  hdrezka.py search \"матрица\"\n"
                "  hdrezka.py info \"матрица\"\n"
                "  hdrezka.py download <url> -t \"Дубляж\" -q 1080p --subs ru,ua\n"
@@ -1115,12 +1116,19 @@ def build_parser():
     d.add_argument("-o", "--dir", help="тека для збереження (типово /volume1/Download)")
     d.add_argument("--overwrite", action="store_true", help="перезавантажувати існуючі")
     d.add_argument("--url-only", action="store_true",
-                   help="лише надрукувати прямі MP4-URL (для Download Station)")
+                   help="лише надрукувати прямі MP4-URL")
     d.set_defaults(func=cmd_download)
     return p
 
 
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv and is_tty():
+        q = ask("Назва фільму/серіалу або URL: ")
+        if not q:
+            return 1
+        argv = ["download", q]
     args = build_parser().parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         try:
