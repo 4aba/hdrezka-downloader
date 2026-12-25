@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
-/data/
-/downloads/
+/data/*
+!/data/.gitkeep
+/downloads/*
+!/downloads/.gitkeep
 .env
