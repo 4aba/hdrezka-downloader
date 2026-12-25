@@ -5,6 +5,7 @@ import json
 import os
 import posixpath
 import queue
+import shutil
 import threading
 import time
 import uuid
@@ -196,12 +197,15 @@ class TaskManager:
     def _remove_part(self, rel):
         try:
             path = safe_join(self.downloads_dir, rel + ".part")
+            work_dir = safe_join(self.downloads_dir, rel + ".ytdlp")
         except ValueError:
             return
         try:
             os.remove(path)
         except OSError:
             pass
+        if os.path.isdir(work_dir):
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def _claim_rel_locked(self, desired):
         candidate = str(desired or "").replace("\\", "/").lstrip("/")
@@ -284,11 +288,22 @@ class TaskManager:
                 parent = os.path.dirname(dest_path)
                 if parent:
                     os.makedirs(parent, exist_ok=True)
-                downloader.download_job(
+                actual_path = downloader.run_job(
                     job, dest_path,
                     lambda done, total, speed: self._progress(
                         task_id, done, total, speed),
                     ctrl["pause"], ctrl["cancel"])
+                if (actual_path
+                        and os.path.abspath(actual_path) != os.path.abspath(dest_path)):
+                    dest_path = actual_path
+                    rel = os.path.relpath(dest_path, self.downloads_dir).replace(
+                        os.sep, "/")
+                    with self.lock:
+                        current = self.tasks.get(task_id)
+                        if current is not None:
+                            current["dest_rel"] = rel
+                            current["file_name"] = posixpath.basename(rel)
+                            self._save_locked()
                 warnings = []
                 for sub in job.get("subtitles") or []:
                     sub_path = os.path.splitext(dest_path)[0] + "." + sub["code"] + ".vtt"

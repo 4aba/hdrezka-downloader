@@ -14,6 +14,7 @@
     stream: null,
     streamSeq: 0,
     results: [],
+    resultsProvider: "hdrezka",
     settings: null,
     toastTimer: null,
   };
@@ -217,10 +218,15 @@
 
   function taskRowHtml(task) {
     const st = task.status;
-    const provider = task.provider === "direct" ? "URL" : "HDrezka";
+    const provider = task.provider === "direct"
+      ? "URL"
+      : (task.provider === "youtube" ? "YouTube" : "HDrezka");
     let metaHtml;
     if (task.provider === "direct") {
       metaHtml = `<div class="meta-line"><span class="muted">Файл:</span> ${esc(task.file_name || task.title || "—")}</div>`;
+    } else if (task.provider === "youtube") {
+      metaHtml = `<div class="meta-line"><span class="muted">Канал:</span> ${esc(task.channel || "—")}</div>
+                  <div class="meta-line"><span class="muted">Якість:</span> ${esc(task.actual_quality || task.quality || "best")}</div>`;
     } else {
       let quality;
       if (task.actual_quality) {
@@ -281,7 +287,7 @@
     const empty = $("#empty-state");
     empty.classList.toggle("hidden", visible.length > 0);
     if (!visible.length) {
-      if (state.filter === "all") empty.textContent = "Тут поки нічого немає. Додайте фільм, серіал або прямий URL вище.";
+      if (state.filter === "all") empty.textContent = "Тут поки нічого немає. Додайте фільм, серіал, відео YouTube або прямий URL вище.";
       else empty.textContent = "У цій категорії завантажень немає.";
     }
   }
@@ -398,9 +404,13 @@
     });
     const direct = mode === "direct";
     $("#direct-filename").classList.toggle("hidden", !direct);
-    $("#query").placeholder = direct
-      ? "https://example.com/file.mp4"
-      : "Назва фільму/серіалу або URL сторінки HDrezka";
+    if (direct) {
+      $("#query").placeholder = "https://example.com/file.mp4";
+    } else if (mode === "youtube") {
+      $("#query").placeholder = "Посилання YouTube або назва відео";
+    } else {
+      $("#query").placeholder = "Назва фільму/серіалу або URL сторінки HDrezka";
+    }
     $("#query").type = direct ? "url" : "search";
     $("#add-submit").textContent = direct ? "Додати" : "Знайти";
   }
@@ -445,9 +455,10 @@
     try {
       const data = await api("/api/resolve", {
         method: "POST",
-        body: { provider: "hdrezka", query: value },
+        body: { provider: state.mode, query: value },
       });
       if (data.kind === "results") {
+        state.resultsProvider = state.mode;
         renderResults(data.items || []);
         openModal("results-modal");
       } else if (data.kind === "video") {
@@ -488,7 +499,7 @@
     try {
       const data = await api("/api/resolve", {
         method: "POST",
-        body: { provider: "hdrezka", query: item.url },
+        body: { provider: state.resultsProvider, query: item.url },
       });
       if (data.kind === "video") {
         closeModal("results-modal");
@@ -519,20 +530,34 @@
     state.stream = null;
     state.streamSeq += 1;
     const meta = $("#add-video-meta");
-    const year = video.year ? " (" + esc(video.year) + ")" : "";
-    const orig = video.orig ? " · " + esc(video.orig) : "";
-    meta.innerHTML = `<div class="vtitle">${esc(video.title)}${year}</div>
-      <div class="vsub">${video.series ? "Серіал" : "Фільм"}${orig}</div>`;
+    const isYt = video.provider === "youtube";
+    if (isYt) {
+      const parts = ["YouTube"];
+      if (video.channel) parts.push(video.channel);
+      if (video.duration_text) parts.push(video.duration_text);
+      meta.innerHTML = `<div class="vtitle">${esc(video.title)}</div>
+        <div class="vsub">${esc(parts.join(" · "))}</div>`;
+    } else {
+      const year = video.year ? " (" + esc(video.year) + ")" : "";
+      const orig = video.orig ? " · " + esc(video.orig) : "";
+      meta.innerHTML = `<div class="vtitle">${esc(video.title)}${year}</div>
+        <div class="vsub">${video.series ? "Серіал" : "Фільм"}${orig}</div>`;
+    }
     const tsel = $("#add-translator");
-    tsel.innerHTML = (video.translators || []).map((tr) => {
-      const marks = [];
-      if (tr.premium) marks.push("Premium");
-      if (String(tr.director) === "1") marks.push("реж. версія");
-      const label = tr.name + (marks.length ? " [" + marks.join(", ") + "]" : "");
-      return `<option value="${esc(tr.id)}">${esc(label)}</option>`;
-    }).join("");
-    if (video.default_translator) tsel.value = String(video.default_translator);
-    else if (video.translators && video.translators.length) tsel.value = String(video.translators[0].id);
+    $("#translator-field").classList.toggle("hidden", isYt);
+    if (isYt) {
+      tsel.innerHTML = "";
+    } else {
+      tsel.innerHTML = (video.translators || []).map((tr) => {
+        const marks = [];
+        if (tr.premium) marks.push("Premium");
+        if (String(tr.director) === "1") marks.push("реж. версія");
+        const label = tr.name + (marks.length ? " [" + marks.join(", ") + "]" : "");
+        return `<option value="${esc(tr.id)}">${esc(label)}</option>`;
+      }).join("");
+      if (video.default_translator) tsel.value = String(video.default_translator);
+      else if (video.translators && video.translators.length) tsel.value = String(video.translators[0].id);
+    }
     $("#add-quality").innerHTML = '<option value="best">best — найкраща доступна</option>';
     $("#add-quality-note").textContent = "";
     $("#add-season").innerHTML = "";
@@ -555,10 +580,13 @@
     $("#add-quality").innerHTML = '<option value="best">завантаження...</option>';
     $("#add-subs").innerHTML = '<span class="hint">Завантаження...</span>';
     setAddError("");
+    const isYt = video.provider === "youtube";
     try {
       const data = await api("/api/stream", {
         method: "POST",
-        body: { provider: "hdrezka", url: video.url, translator_id: translatorId },
+        body: isYt
+          ? { provider: "youtube", url: video.url }
+          : { provider: "hdrezka", url: video.url, translator_id: translatorId },
       });
       if (seq !== state.streamSeq) return;
       state.stream = data;
@@ -573,6 +601,10 @@
 
   function updateQualityNote() {
     const note = $("#add-quality-note");
+    if (state.video && state.video.provider === "youtube") {
+      note.textContent = "YouTube: yt-dlp + ffmpeg; окремі відео- й аудіодоріжки об'єднуються у MP4, субтитри — у VTT.";
+      return;
+    }
     const quality = $("#add-quality").value;
     const formats = (state.stream && state.stream.formats) || [];
     const fmt = formats.find((f) => f.name === quality);
@@ -639,13 +671,13 @@
     btn.disabled = true;
     setAddError("");
     const body = {
-      provider: "hdrezka",
+      provider: video.provider || "hdrezka",
       url: video.url,
-      translator_id: $("#add-translator").value,
       quality: $("#add-quality").value || "best",
       subs: $$("#add-subs input:checked").map((c) => c.value),
     };
-    if (video.series) {
+    if (body.provider !== "youtube") body.translator_id = $("#add-translator").value;
+    if (body.provider === "hdrezka" && video.series) {
       body.season = $("#add-season").value || "all";
       body.episodes = $("#add-episodes").value.trim() || "all";
     }

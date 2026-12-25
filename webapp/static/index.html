@@ -13,7 +13,7 @@
       <div class="brand-mark" aria-hidden="true">↓</div>
       <div>
         <h1>HDrezka Downloader</h1>
-        <div class="sub">Черга завантажень · HDrezka та прямі URL</div>
+        <div class="sub">Черга завантажень · HDrezka, YouTube та прямі URL</div>
       </div>
     </div>
     <button id="btn-settings" class="btn">Налаштування</button>
@@ -22,6 +22,7 @@
   <section class="add-bar" aria-label="Додати завантаження">
     <div class="mode-switch" role="tablist" aria-label="Тип джерела">
       <button type="button" class="mode active" data-mode="hdrezka" role="tab" aria-selected="true">HDrezka</button>
+      <button type="button" class="mode" data-mode="youtube" role="tab" aria-selected="false">YouTube</button>
       <button type="button" class="mode" data-mode="direct" role="tab" aria-selected="false">Прямий URL</button>
     </div>
     <form id="add-form" class="add-form">
@@ -52,10 +53,10 @@
         <div id="summary" class="summary"></div>
       </div>
       <div class="task-head" aria-hidden="true">
-        <div>Назва</div><div>Озвучка / якість</div><div>Прогрес</div><div>Статус</div><div>Дії</div>
+        <div>Назва</div><div>Деталі</div><div>Прогрес</div><div>Статус</div><div>Дії</div>
       </div>
       <div id="tasks-body" class="task-rows"></div>
-      <div id="empty-state" class="empty hidden">Тут поки нічого немає. Додайте фільм, серіал або прямий URL вище.</div>
+      <div id="empty-state" class="empty hidden">Тут поки нічого немає. Додайте фільм, серіал, відео YouTube або прямий URL вище.</div>
     </main>
   </div>
 </div>
@@ -70,7 +71,7 @@
     <div class="modal-body">
       <div id="add-video-meta" class="video-meta"></div>
       <div class="form-grid">
-        <label>Озвучка
+        <label id="translator-field">Озвучка
           <select id="add-translator"></select>
         </label>
         <label>Якість

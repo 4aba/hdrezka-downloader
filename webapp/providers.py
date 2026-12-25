@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 
 import hdrezka as hz
+from . import ytdlp
 
 DEFAULT_SETTINGS = {
     "hdrezka": {"mirror": hz.DEFAULT_MIRROR, "login": "", "password": ""},
@@ -213,6 +214,7 @@ def _video_payload(video, client=None):
     if client is not None and url:
         url = client.normalize(url)
     return {
+        "provider": "hdrezka",
         "url": url,
         "title": video["title"],
         "orig": video.get("orig") or "",
@@ -221,6 +223,17 @@ def _video_payload(video, client=None):
         "translators": translators,
         "default_translator": str(default_id),
     }
+
+
+def _parse_subs(payload):
+    subs_raw = payload.get("subs") or []
+    if isinstance(subs_raw, str):
+        codes = [x.strip() for x in subs_raw.split(",") if x.strip()]
+    elif isinstance(subs_raw, list):
+        codes = [str(x).strip() for x in subs_raw if str(x).strip()]
+    else:
+        raise ValueError("Некоректний список субтитрів")
+    return list(dict.fromkeys(codes))
 
 
 class HdrezkaProvider:
@@ -321,14 +334,7 @@ class HdrezkaProvider:
         if not page_url:
             raise ValueError("Немає URL відео")
         quality = str(payload.get("quality") or "best").strip() or "best"
-        subs_raw = payload.get("subs") or []
-        if isinstance(subs_raw, str):
-            codes = [x.strip() for x in subs_raw.split(",") if x.strip()]
-        elif isinstance(subs_raw, list):
-            codes = [str(x).strip() for x in subs_raw if str(x).strip()]
-        else:
-            raise ValueError("Некоректний список субтитрів")
-        subs = list(dict.fromkeys(codes))
+        subs = _parse_subs(payload)
         client = make_hdrezka_client(settings)
         raw, final = client.get_html(page_url)
         video = hz.parse_video(raw, final)
@@ -428,6 +434,150 @@ class HdrezkaProvider:
             "subtitles": subs,
             "actual_quality": qname,
             "file_name": filename,
+        }
+
+
+# --------------------------------------------------------------------------
+# YouTube (yt-dlp)
+# --------------------------------------------------------------------------
+
+YOUTUBE_SUB_LANGS = {
+    "uk": "Українська", "en": "English", "ru": "Русский",
+    "pl": "Polski", "de": "Deutsch", "fr": "Français",
+    "es": "Español", "it": "Italiano", "ja": "日本語",
+}
+
+
+def _youtube_channel(info):
+    return str(info.get("channel") or info.get("uploader") or "").strip()
+
+
+def _youtube_url_from_entry(entry):
+    url = ytdlp.canonical_url(entry.get("url"))
+    if url:
+        return url
+    vid = str(entry.get("id") or "").strip()
+    if ytdlp.VIDEO_ID_RE.match(vid):
+        return "https://www.youtube.com/watch?v=" + vid
+    return None
+
+
+class YoutubeProvider:
+    name = "youtube"
+
+    def resolve(self, settings, payload):
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise ValueError("Вкажіть назву або URL")
+        url = ytdlp.canonical_url(query)
+        if url:
+            info = ytdlp.get_info(url)
+            return {"kind": "video", "video": self._video_payload(info, url)}
+        if ytdlp.is_youtube_url(query):
+            raise ValueError(
+                "Підтримуються лише окремі відео YouTube, без плейлистів і каналів")
+        items = []
+        for entry in ytdlp.search(query):
+            item_url = _youtube_url_from_entry(entry)
+            if not item_url:
+                continue
+            parts = [_youtube_channel(entry),
+                     ytdlp.format_duration(entry.get("duration"))]
+            items.append({
+                "title": str(entry.get("title") or item_url),
+                "info": " · ".join(p for p in parts if p),
+                "url": item_url,
+            })
+        if not items:
+            raise RuntimeError("Нічого не знайдено за запитом %r" % query)
+        return {"kind": "results", "items": items[:20]}
+
+    def _video_payload(self, info, url):
+        channel = _youtube_channel(info)
+        duration = info.get("duration")
+        return {
+            "provider": "youtube",
+            "url": url,
+            "title": str(info.get("title") or "YouTube").strip(),
+            "channel": channel,
+            "duration_text": ytdlp.format_duration(duration),
+        }
+
+    def stream(self, settings, payload):
+        url = ytdlp.canonical_url(payload.get("url"))
+        if not url:
+            raise ValueError("Потрібен URL відео YouTube")
+        info = ytdlp.get_info(url)
+        heights = set()
+        for fmt in info.get("formats") or []:
+            if not isinstance(fmt, dict):
+                continue
+            if fmt.get("vcodec") in (None, "none"):
+                continue
+            try:
+                height = int(fmt.get("height") or 0)
+            except (TypeError, ValueError):
+                height = 0
+            if height > 0:
+                heights.add(height)
+        formats = [{"name": "best"}]
+        for height in sorted(heights, reverse=True):
+            formats.append({"name": "%dp" % height, "height": height})
+        subs = []
+        for code in sorted((info.get("subtitles") or {}).keys()):
+            if not re.match(r"^[A-Za-z0-9_-]+$", str(code)):
+                continue
+            title = YOUTUBE_SUB_LANGS.get(
+                str(code).split("-")[0], str(code))
+            subs.append({"code": code, "title": title})
+        return {
+            "formats": formats,
+            "subtitles": subs,
+            "seasons": [],
+            "default_season": None,
+            "default_episode": None,
+        }
+
+    def build_tasks(self, settings, payload):
+        url = ytdlp.canonical_url(payload.get("url"))
+        if not url:
+            raise ValueError("Потрібен URL відео YouTube")
+        quality = str(payload.get("quality") or "best").strip() or "best"
+        ytdlp.format_selector(quality)
+        subs = _parse_subs(payload)
+        for code in subs:
+            if not re.match(r"^[A-Za-z0-9_-]+$", code):
+                raise ValueError("Некоректний код субтитрів: %s" % code)
+        info = ytdlp.get_info(url)
+        title = str(info.get("title") or "YouTube").strip()
+        return [{
+            "provider": self.name,
+            "title": title,
+            "name_base": hz.sanitize_filename(title),
+            "source_url": url,
+            "quality": quality,
+            "subs": subs,
+            "channel": _youtube_channel(info),
+        }]
+
+    def prepare(self, settings, task):
+        url = ytdlp.canonical_url(task.get("source_url"))
+        if not url:
+            raise ValueError("Потрібен URL відео YouTube")
+        quality = str(task.get("quality") or "best")
+        ytdlp.format_selector(quality)
+        base = hz.sanitize_filename(task.get("name_base") or task.get("title"))
+        filename = base + ".mp4"
+        return {
+            "kind": "ytdlp",
+            "source_url": url,
+            "quality": quality,
+            "subs": list(task.get("subs") or []),
+            "dest_rel": filename,
+            "file_name": filename,
+            "title": task.get("title") or base,
+            "actual_quality": None if quality == "best" else quality,
+            "subtitles": [],
         }
 
 
@@ -561,6 +711,7 @@ class DirectProvider:
 
 PROVIDERS = {
     HdrezkaProvider.name: HdrezkaProvider(),
+    YoutubeProvider.name: YoutubeProvider(),
     DirectProvider.name: DirectProvider(),
 }
 
