@@ -1,0 +1,13 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+*.part
+.env
+data
+downloads
+webapp/data
+webapp/downloads
+test_*.py
+README.md
+docker-compose.yml

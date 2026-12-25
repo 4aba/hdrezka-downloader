@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HDrezka Downloader</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">↓</div>
+      <div>
+        <h1>HDrezka Downloader</h1>
+        <div class="sub">Черга завантажень · HDrezka та прямі URL</div>
+      </div>
+    </div>
+    <button id="btn-settings" class="btn">Налаштування</button>
+  </header>
+
+  <section class="add-bar" aria-label="Додати завантаження">
+    <div class="mode-switch" role="tablist" aria-label="Тип джерела">
+      <button type="button" class="mode active" data-mode="hdrezka" role="tab" aria-selected="true">HDrezka</button>
+      <button type="button" class="mode" data-mode="direct" role="tab" aria-selected="false">Прямий URL</button>
+    </div>
+    <form id="add-form" class="add-form">
+      <input id="query" type="search" autocomplete="off"
+             placeholder="Назва фільму/серіалу або URL сторінки HDrezka" aria-label="Назва або URL">
+      <input id="direct-filename" type="text" class="hidden" autocomplete="off"
+             placeholder="Назва файлу (необов'язково)" aria-label="Назва файлу">
+      <button id="add-submit" class="btn primary" type="submit">Знайти</button>
+    </form>
+  </section>
+
+  <div class="workspace">
+    <aside class="sidebar" aria-label="Фільтри">
+      <div class="side-title">Завантаження</div>
+      <nav id="filters" class="filters">
+        <button type="button" class="filter active" data-filter="all">Всі <span class="count" id="cnt-all">0</span></button>
+        <button type="button" class="filter" data-filter="active">Активні <span class="count" id="cnt-active">0</span></button>
+        <button type="button" class="filter" data-filter="paused">Пауза <span class="count" id="cnt-paused">0</span></button>
+        <button type="button" class="filter" data-filter="done">Завершені <span class="count" id="cnt-done">0</span></button>
+        <button type="button" class="filter" data-filter="error">Помилки <span class="count" id="cnt-error">0</span></button>
+      </nav>
+      <div class="side-note">Файли зберігаються на сервері. Для готових відео доступні потоковий плеєр і прямий URL.</div>
+    </aside>
+
+    <main class="content">
+      <div class="content-head">
+        <h2 id="list-title">Всі завантаження</h2>
+        <div id="summary" class="summary"></div>
+      </div>
+      <div class="task-head" aria-hidden="true">
+        <div>Назва</div><div>Озвучка / якість</div><div>Прогрес</div><div>Статус</div><div>Дії</div>
+      </div>
+      <div id="tasks-body" class="task-rows"></div>
+      <div id="empty-state" class="empty hidden">Тут поки нічого немає. Додайте фільм, серіал або прямий URL вище.</div>
+    </main>
+  </div>
+</div>
+
+<!-- Модальне вікно: додавання з HDrezka -->
+<div id="add-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="add-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="add-title">Додати завантаження</h2>
+      <button type="button" class="icon-btn" data-close="add-modal" aria-label="Закрити">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="add-video-meta" class="video-meta"></div>
+      <div class="form-grid">
+        <label>Озвучка
+          <select id="add-translator"></select>
+        </label>
+        <label>Якість
+          <select id="add-quality"></select>
+        </label>
+        <div id="series-fields" class="series-fields hidden">
+          <label>Сезон
+            <select id="add-season"></select>
+          </label>
+          <label>Серії
+            <input id="add-episodes" type="text" value="all" autocomplete="off" placeholder="all або 1-5, 7">
+          </label>
+        </div>
+        <div class="subs-box">
+          <div class="label">Субтитри</div>
+          <div id="add-subs" class="checks"></div>
+        </div>
+      </div>
+      <div id="add-quality-note" class="hint"></div>
+      <div id="add-error" class="msg hidden"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close="add-modal">Скасувати</button>
+      <button type="button" id="add-confirm" class="btn primary">Додати в чергу</button>
+    </div>
+  </div>
+</div>
+
+<!-- Модальне вікно: результати пошуку -->
+<div id="results-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="results-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="results-title">Результати пошуку</h2>
+      <button type="button" class="icon-btn" data-close="results-modal" aria-label="Закрити">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="results-list" class="results-list"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close="results-modal">Закрити</button>
+    </div>
+  </div>
+</div>
+
+<!-- Модальне вікно: налаштування -->
+<div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="settings-title">Налаштування</h2>
+      <button type="button" class="icon-btn" data-close="settings-modal" aria-label="Закрити">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="settings-section">HDrezka</div>
+      <label>Дзеркало
+        <div class="input-row">
+          <input id="set-mirror" type="url" autocomplete="off" placeholder="https://hdrezka.me">
+          <button type="button" id="test-mirror" class="btn">Тест</button>
+        </div>
+      </label>
+      <div id="mirror-result" class="msg hidden"></div>
+      <label>Логін / email
+        <input id="set-login" type="text" autocomplete="username">
+      </label>
+      <label>Пароль
+        <input id="set-password" type="password" autocomplete="current-password">
+      </label>
+      <p class="hint">Логін і пароль потрібні для Premium-якостей (1080p Ultra, 4K). Залиште пароль порожнім, щоб не змінювати збережений.</p>
+      <div id="settings-msg" class="msg hidden"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close="settings-modal">Закрити</button>
+      <button type="button" id="save-settings" class="btn primary">Зберегти</button>
+    </div>
+  </div>
+</div>
+
+<!-- Модальне вікно: веб-плеєр -->
+<div id="player-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="player-title">
+  <div class="modal-card player-card">
+    <div class="modal-head">
+      <h2 id="player-title">Перегляд</h2>
+      <button type="button" class="icon-btn" data-close="player-modal" aria-label="Закрити">×</button>
+    </div>
+    <div class="modal-body player-body">
+      <video id="player-video" controls playsinline preload="metadata"></video>
+      <div id="player-status" class="hint">Потокове відтворення через HTTP Range. Якщо браузер не підтримує кодек/контейнер, завантажте файл.</div>
+    </div>
+    <div class="modal-foot">
+      <a id="player-download" class="btn" download>Завантажити файл</a>
+      <button type="button" class="btn" data-close="player-modal">Закрити</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+services:
+  hdrezka-web:
+    build: .
+    container_name: hdrezka-web
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads
+    environment:
+      TZ: Europe/Kyiv
+    restart: unless-stopped

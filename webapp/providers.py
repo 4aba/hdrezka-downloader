@@ -1,0 +1,572 @@
+# -*- coding: utf-8 -*-
+"""Провайдери завантажень і налаштування веб-інтерфейсу."""
+import copy
+import json
+import os
+import posixpath
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import hdrezka as hz
+
+DEFAULT_SETTINGS = {
+    "hdrezka": {"mirror": hz.DEFAULT_MIRROR, "login": "", "password": ""},
+}
+
+
+def normalize_mirror(mirror):
+    value = str(mirror or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Дзеркало має бути http:// або https://")
+    return value
+
+
+class SettingsStore:
+    """JSON-налаштування в data_dir; простір імен на провайдера."""
+
+    def __init__(self, data_dir, env=None):
+        os.makedirs(data_dir, exist_ok=True)
+        self.path = os.path.join(data_dir, "settings.json")
+        self.lock = threading.Lock()
+        env = os.environ if env is None else env
+        self.settings = copy.deepcopy(DEFAULT_SETTINGS)
+        loaded = False
+        if os.path.exists(self.path):
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for name in self.settings:
+                        if isinstance(raw.get(name), dict):
+                            self.settings[name].update(raw[name])
+                    loaded = True
+            except (OSError, ValueError):
+                loaded = False
+        if not loaded:
+            hd = self.settings["hdrezka"]
+            try:
+                hd["mirror"] = normalize_mirror(
+                    env.get("HDREZKA_MIRROR") or hz.DEFAULT_MIRROR)
+            except ValueError:
+                hd["mirror"] = hz.DEFAULT_MIRROR
+            hd["login"] = str(env.get("HDREZKA_LOGIN") or "").strip()
+            hd["password"] = str(env.get("HDREZKA_PASSWORD") or "")
+            self._save_locked()
+        hd = self.settings["hdrezka"]
+        try:
+            hd["mirror"] = normalize_mirror(hd.get("mirror"))
+        except ValueError:
+            hd["mirror"] = hz.DEFAULT_MIRROR
+        hd["login"] = str(hd.get("login") or "").strip()
+        hd["password"] = str(hd.get("password") or "")
+        if not hd["login"]:
+            hd["password"] = ""
+
+    def _save_locked(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, self.path)
+
+    def _public_locked(self):
+        out = {}
+        for name, values in self.settings.items():
+            item = {}
+            for key, value in values.items():
+                if key == "password":
+                    item["has_password"] = bool(value)
+                else:
+                    item[key] = value
+            out[name] = item
+        return copy.deepcopy(out)
+
+    def get(self):
+        with self.lock:
+            return copy.deepcopy(self.settings)
+
+    def public(self):
+        with self.lock:
+            return self._public_locked()
+
+    def update(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError("Очікувався JSON-об'єкт")
+        with self.lock:
+            data = copy.deepcopy(self.settings)
+            hd_new = payload.get("hdrezka")
+            if isinstance(hd_new, dict):
+                hd = data.setdefault("hdrezka", dict(DEFAULT_SETTINGS["hdrezka"]))
+                old_login = str(hd.get("login") or "")
+                if "mirror" in hd_new:
+                    hd["mirror"] = normalize_mirror(hd_new.get("mirror"))
+                if "login" in hd_new:
+                    hd["login"] = str(hd_new.get("login") or "").strip()
+                password = hd_new.get("password")
+                if password:
+                    hd["password"] = str(password)
+                elif hd["login"] != old_login:
+                    hd["password"] = ""
+                if not hd["login"]:
+                    hd["password"] = ""
+            self.settings = data
+            self._save_locked()
+            return self._public_locked()
+
+
+def test_mirror(mirror):
+    value = normalize_mirror(mirror)
+    started = time.monotonic()
+    client = hz.Client(value, timeout=20)
+    raw, final = client.get_html(value + "/")
+    if not raw:
+        raise RuntimeError("Дзеркало повернуло порожню сторінку")
+    ms = int((time.monotonic() - started) * 1000)
+    return {"ok": True, "latency_ms": ms,
+            "message": "Дзеркало доступне (%d мс)" % ms}
+
+
+# --------------------------------------------------------------------------
+# Спільні хелпери
+# --------------------------------------------------------------------------
+
+_UA_RE = re.compile(r"(укр|ukrain|\bua\b)", re.I)
+_RU_RE = re.compile(r"(рус|рос|russ|\bru\b)", re.I)
+
+
+def translation_group(name):
+    text = name or ""
+    if _UA_RE.search(text):
+        return 0
+    if _RU_RE.search(text):
+        return 1
+    return 2
+
+
+def translation_sort_key(translator):
+    return (translation_group(translator.get("name")),
+            (translator.get("name") or "").casefold())
+
+
+def sorted_translations(translators):
+    return sorted(translators, key=translation_sort_key)
+
+
+def select_episode_pairs(seasons, season_spec="all", episode_spec="all"):
+    if not seasons:
+        raise RuntimeError("У цієї озвучки немає серій")
+    season_text = str(season_spec if season_spec not in (None, "") else "all").strip()
+    if season_text.lower() in ("all", "a", "всі", "*"):
+        wanted_seasons = sorted(seasons)
+    else:
+        wanted_seasons = hz.parse_range(season_text, "сезонів")
+        missing = [s for s in wanted_seasons if s not in seasons]
+        if missing:
+            raise RuntimeError("Немає сезонів %s. Доступні: %s" % (
+                ", ".join(map(str, missing)), ", ".join(map(str, sorted(seasons)))))
+    episode_text = str(episode_spec if episode_spec not in (None, "") else "all").strip()
+    episode_nums = None
+    if episode_text.lower() not in ("all", "a", "всі", "*"):
+        episode_nums = hz.parse_range(episode_text, "серій")
+    pairs = []
+    for season in wanted_seasons:
+        episodes = seasons[season]["episodes"]
+        available = sorted(episodes)
+        if episode_nums is not None:
+            missing = [e for e in episode_nums if e not in episodes]
+            if missing:
+                raise RuntimeError("У сезоні %d немає серій %s. Доступні: %s" % (
+                    season, ", ".join(map(str, missing)),
+                    ", ".join(map(str, available))))
+            selected = [e for e in available if e in episode_nums]
+        else:
+            selected = available
+        for episode in selected:
+            pairs.append((season, episode, episodes[episode]))
+    if not pairs:
+        raise RuntimeError("Не вибрано жодної серії")
+    return pairs
+
+
+def make_hdrezka_client(settings):
+    hd = settings.get("hdrezka") or {}
+    client = hz.Client(hd.get("mirror") or hz.DEFAULT_MIRROR, timeout=30)
+    login = str(hd.get("login") or "").strip()
+    password = str(hd.get("password") or "")
+    if login:
+        if not password:
+            raise RuntimeError("У налаштуваннях вказано логін без пароля")
+        client.login(login, password)
+    return client
+
+
+def _video_payload(video, client=None):
+    translators = sorted_translations([dict(t) for t in video["translators"]])
+    default_id = next(
+        (t["id"] for t in translators if t.get("default")),
+        translators[0]["id"] if translators else "")
+    url = video.get("url") or ""
+    if client is not None and url:
+        url = client.normalize(url)
+    return {
+        "url": url,
+        "title": video["title"],
+        "orig": video.get("orig") or "",
+        "year": video.get("year") or "",
+        "series": bool(video.get("series")),
+        "translators": translators,
+        "default_translator": str(default_id),
+    }
+
+
+class HdrezkaProvider:
+    name = "hdrezka"
+
+    def resolve(self, settings, payload):
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise ValueError("Вкажіть назву або URL")
+        client = make_hdrezka_client(settings)
+        if re.match(r"https?://", query, re.I):
+            return {"kind": "video", "video": self._load_video(client, query)}
+        results = hz.quick_search(client, query)
+        if not results:
+            raise RuntimeError("Нічого не знайдено за запитом %r" % query)
+        if len(results) == 1:
+            return {"kind": "video",
+                    "video": self._load_video(client, client.normalize(results[0]["url"]))}
+        items = [{
+            "title": r["title"], "info": r["info"],
+            "url": client.normalize(r["url"]),
+        } for r in results[:30]]
+        return {"kind": "results", "items": items}
+
+    def _load_video(self, client, page_url):
+        raw, final = client.get_html(page_url)
+        video = hz.parse_video(raw, final)
+        video["url"] = client.normalize(final)
+        return _video_payload(video, client)
+
+    def stream(self, settings, payload):
+        page_url = str(payload.get("url") or "").strip()
+        if not page_url:
+            raise ValueError("Немає URL відео")
+        client = make_hdrezka_client(settings)
+        raw, final = client.get_html(page_url)
+        video = hz.parse_video(raw, final)
+        translators = video["translators"]
+        tid = str(payload.get("translator_id") or "")
+        translator = next((t for t in translators if str(t["id"]) == tid), None)
+        if translator is None:
+            raise RuntimeError("Озвучку не знайдено на сторінці")
+        seasons_out = []
+        season_pick = episode_pick = None
+        if video["series"]:
+            seasons = hz.get_episodes(client, video, translator)
+            if not seasons:
+                raise RuntimeError("У цієї озвучки немає серій")
+            for season in sorted(seasons):
+                seasons_out.append({
+                    "season": season,
+                    "name": seasons[season]["name"],
+                    "episodes": len(seasons[season]["episodes"]),
+                })
+            if payload.get("season") not in (None, ""):
+                try:
+                    season_pick = int(payload["season"])
+                except (TypeError, ValueError):
+                    raise ValueError("Некоректний сезон")
+            else:
+                season_pick = sorted(seasons)[0]
+            if season_pick not in seasons:
+                raise RuntimeError("Немає сезону %s" % season_pick)
+            episodes = sorted(seasons[season_pick]["episodes"])
+            if payload.get("episode") not in (None, ""):
+                try:
+                    episode_pick = int(payload["episode"])
+                except (TypeError, ValueError):
+                    raise ValueError("Некоректна серія")
+            else:
+                episode_pick = episodes[0]
+            if episode_pick not in seasons[season_pick]["episodes"]:
+                raise RuntimeError("У сезоні %d немає серії %s" % (
+                    season_pick, episode_pick))
+            stream = hz.get_stream(client, video, translator, season_pick, episode_pick)
+        else:
+            stream = hz.get_stream(client, video, translator)
+        formats = []
+        for name in hz.sorted_qualities(stream["formats"]):
+            fmt = stream["formats"][name]
+            formats.append({
+                "name": name,
+                "premium": bool(fmt["premium"]),
+                "hls_only": not fmt["mp4"] and bool(fmt["hls"]),
+            })
+        subs = [{"code": s["code"], "title": s["title"]}
+                for s in stream["subtitles"]]
+        return {
+            "formats": formats,
+            "subtitles": subs,
+            "seasons": seasons_out,
+            "default_season": season_pick,
+            "default_episode": episode_pick,
+        }
+
+    def build_tasks(self, settings, payload):
+        page_url = str(payload.get("url") or "").strip()
+        if not page_url:
+            raise ValueError("Немає URL відео")
+        quality = str(payload.get("quality") or "best").strip() or "best"
+        subs_raw = payload.get("subs") or []
+        if isinstance(subs_raw, str):
+            codes = [x.strip() for x in subs_raw.split(",") if x.strip()]
+        elif isinstance(subs_raw, list):
+            codes = [str(x).strip() for x in subs_raw if str(x).strip()]
+        else:
+            raise ValueError("Некоректний список субтитрів")
+        subs = list(dict.fromkeys(codes))
+        client = make_hdrezka_client(settings)
+        raw, final = client.get_html(page_url)
+        video = hz.parse_video(raw, final)
+        if not video["translators"]:
+            raise RuntimeError("На сторінці не знайдено озвучок")
+        tid = str(payload.get("translator_id") or "")
+        translator = next(
+            (t for t in video["translators"] if str(t["id"]) == tid), None)
+        if translator is None:
+            raise RuntimeError("Оберіть озвучку")
+        if video["series"]:
+            seasons = hz.get_episodes(client, video, translator)
+            pairs = select_episode_pairs(
+                seasons, payload.get("season", "all"),
+                payload.get("episodes", "all"))
+        else:
+            pairs = [(None, None, "")]
+        first_season, first_episode, _ = pairs[0]
+        if video["series"]:
+            first_stream = hz.get_stream(
+                client, video, translator, first_season, first_episode)
+        else:
+            first_stream = hz.get_stream(client, video, translator)
+        qname, qpremium = hz.resolve_quality(first_stream["formats"], quality)
+        if qpremium:
+            raise RuntimeError(
+                "Якість %s доступна лише з HDrezka Premium (без підписки CDN "
+                "віддає тизер). Увійдіть у налаштуваннях або виберіть іншу "
+                "якість." % qname)
+        base = video["title"]
+        if video.get("year"):
+            base = "%s (%s)" % (base, video["year"])
+        series_dir = hz.sanitize_filename(base) if video["series"] else ""
+        source_url = client.normalize(final)
+        tasks = []
+        for season, episode, episode_title in pairs:
+            if video["series"]:
+                name_base = "%s - S%02dE%02d" % (base, season, episode)
+                title = name_base
+                if episode_title:
+                    title += " — " + episode_title
+            else:
+                name_base = base
+                title = base
+            tasks.append({
+                "provider": self.name,
+                "title": title,
+                "name_base": name_base,
+                "series_dir": series_dir,
+                "source_url": source_url,
+                "translator_id": str(translator["id"]),
+                "translator_name": translator["name"],
+                "quality": quality,
+                "season": season,
+                "episode": episode,
+                "subs": subs,
+            })
+        return tasks
+
+    def prepare(self, settings, task):
+        client = make_hdrezka_client(settings)
+        raw, final = client.get_html(task["source_url"])
+        video = hz.parse_video(raw, final)
+        translator = next(
+            (t for t in video["translators"]
+             if str(t["id"]) == str(task.get("translator_id"))), None)
+        if translator is None:
+            raise RuntimeError("Озвучку «%s» не знайдено на сторінці" %
+                               task.get("translator_name", ""))
+        if video["series"]:
+            stream = hz.get_stream(
+                client, video, translator, task["season"], task["episode"])
+        else:
+            stream = hz.get_stream(client, video, translator)
+        qname, qpremium = hz.resolve_quality(
+            stream["formats"], task.get("quality") or "best")
+        if qpremium:
+            raise RuntimeError(
+                "Якість %s доступна лише з HDrezka Premium (без підписки CDN "
+                "віддає тизер)" % qname)
+        fmt = stream["formats"][qname]
+        if not fmt["mp4"]:
+            raise RuntimeError(
+                "Для якості %s немає прямого MP4-посилання (лише HLS)" % qname)
+        filename = hz.sanitize_filename("%s - %s [%s].mp4" % (
+            task["name_base"], translator["name"], qname))
+        folder = task.get("series_dir") or ""
+        dest_rel = posixpath.join(folder, filename) if folder else filename
+        wanted_subs = set(task.get("subs") or [])
+        subs = [{"code": s["code"], "url": s["url"]}
+                for s in stream["subtitles"] if s["code"] in wanted_subs]
+        return {
+            "urls": list(fmt["mp4"]),
+            "referer": final,
+            "opener": client.open,
+            "dest_rel": dest_rel,
+            "subtitles": subs,
+            "actual_quality": qname,
+            "file_name": filename,
+        }
+
+
+# --------------------------------------------------------------------------
+# Прямий URL
+# --------------------------------------------------------------------------
+
+CONTENT_TYPE_EXT = {
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+    "video/quicktime": ".mov",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/ogg": ".ogg",
+    "application/zip": ".zip",
+    "application/pdf": ".pdf",
+}
+
+
+def validate_direct_url(url):
+    value = str(url or "").strip()
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("URL має починатися з http:// або https://")
+    return value
+
+
+def _filename_from_disposition(header):
+    if not header:
+        return ""
+    match = re.search(r"filename\*\s*=\s*(?:UTF-8'')?([^;]+)", header, re.I)
+    if match:
+        return urllib.parse.unquote(match.group(1).strip().strip('"'))
+    match = (re.search(r'filename\s*=\s*"([^"]+)"', header, re.I) or
+             re.search(r"filename\s*=\s*([^;]+)", header, re.I))
+    if match:
+        return match.group(1).strip().strip('"')
+    return ""
+
+
+def _probe_direct(url):
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": hz.UA, "Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return {
+                "final_url": resp.geturl(),
+                "content_type": (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower(),
+                "disposition": resp.headers.get("Content-Disposition") or "",
+            }
+    except Exception:
+        return {}
+
+
+def _direct_filename(task, probe):
+    name = str(task.get("filename") or "").strip()
+    if name:
+        name = hz.sanitize_filename(os.path.basename(name.replace("\\", "/")))
+    else:
+        candidates = []
+        cd_name = _filename_from_disposition(probe.get("disposition"))
+        if cd_name:
+            candidates.append(cd_name)
+        final_url = probe.get("final_url") or task["url"]
+        raw_path = urllib.parse.urlsplit(final_url).path
+        base = urllib.parse.unquote(raw_path.rsplit("/", 1)[-1])
+        if base:
+            candidates.append(base)
+        for candidate in candidates:
+            clean = hz.sanitize_filename(
+                os.path.basename(candidate.replace("\\", "/")))
+            if clean:
+                name = clean
+                break
+        if not name:
+            name = "download"
+    if "." not in name:
+        ext = CONTENT_TYPE_EXT.get(probe.get("content_type") or "")
+        if ext:
+            name += ext
+    return hz.sanitize_filename(name)
+
+
+def _open_direct(req):
+    return urllib.request.urlopen(req, timeout=30)
+
+
+class DirectProvider:
+    name = "direct"
+
+    def resolve(self, settings, payload):
+        raise RuntimeError("Прямий URL додається одразу")
+
+    def stream(self, settings, payload):
+        raise RuntimeError("Прямий URL не має вибору озвучки/якості")
+
+    def build_tasks(self, settings, payload):
+        url = validate_direct_url(payload.get("url"))
+        filename = str(payload.get("filename") or "").strip()
+        if filename:
+            filename = hz.sanitize_filename(
+                os.path.basename(filename.replace("\\", "/")))
+        path_name = urllib.parse.unquote(
+            urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+        title = filename or path_name or url
+        return [{
+            "provider": self.name,
+            "title": title,
+            "url": url,
+            "filename": filename or None,
+        }]
+
+    def prepare(self, settings, task):
+        url = validate_direct_url(task["url"])
+        probe = _probe_direct(url)
+        filename = _direct_filename(task, probe)
+        parsed = urllib.parse.urlsplit(url)
+        referer = "%s://%s/" % (parsed.scheme, parsed.netloc)
+        return {
+            "urls": [url],
+            "referer": referer,
+            "opener": _open_direct,
+            "dest_rel": filename,
+            "subtitles": [],
+            "actual_quality": None,
+            "file_name": filename,
+            "title": filename,
+        }
+
+
+PROVIDERS = {
+    HdrezkaProvider.name: HdrezkaProvider(),
+    DirectProvider.name: DirectProvider(),
+}
+
+
+def get_provider(name):
+    provider = PROVIDERS.get(str(name or ""))
+    if provider is None:
+        raise ValueError("Невідомий провайдер: %s" % name)
+    return provider
