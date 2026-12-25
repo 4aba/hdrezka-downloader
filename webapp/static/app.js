@@ -625,6 +625,7 @@
     const qsel = $("#add-quality");
     let qualityOptions = '<option value="best">best — найкраща доступна</option>';
     for (const fmt of formats) {
+      if (fmt.name === "best") continue;
       const marks = [];
       if (fmt.premium) marks.push("Premium");
       if (fmt.hls_only) marks.push("тільки HLS");
