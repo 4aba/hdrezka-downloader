@@ -1,6 +1,7 @@
 services:
   hdrezka-web:
     build: .
+    image: hdrezka-downloader:latest
     container_name: hdrezka-web
     ports:
       - "8080:8080"
