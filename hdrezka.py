@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""hdrezka.py — консольний завантажувач з HDrezka для Synology DSM.
+"""hdrezka.py — інтерактивний консольний завантажувач з HDrezka.
 
-Лише стандартна бібліотека Python 3.8+. Скрипт можна запускати просто на NAS:
+Лише стандартна бібліотека Python 3.8+. Запуск:
     python3 hdrezka.py search "матрица"
     python3 hdrezka.py info "матрица"
     python3 hdrezka.py download "матрица"
@@ -1064,8 +1064,6 @@ def cmd_download(args):
 
 
 def default_download_dir():
-    if os.path.isdir("/volume1/Download") and os.access("/volume1/Download", os.W_OK):
-        return "/volume1/Download"
     return os.path.join(os.path.expanduser("~"), "Downloads")
 
 
@@ -1076,7 +1074,7 @@ def default_download_dir():
 def build_parser():
     p = argparse.ArgumentParser(
         description="Інтерактивний консольний завантажувач фільмів/серіалів "
-                    "з HDrezka (Synology DSM, лише stdlib Python).",
+                    "з HDrezka (лише stdlib Python).",
         epilog="Приклади:\n"
                "  hdrezka.py\n"
                "  hdrezka.py search \"матрица\"\n"
@@ -1113,7 +1111,7 @@ def build_parser():
     d.add_argument("--all", action="store_true", help="усі сезони й серії")
     d.add_argument("--subs", default="",
                    help="субтитри: ru,ua,en або all (зберігаються .vtt поруч)")
-    d.add_argument("-o", "--dir", help="тека для збереження (типово /volume1/Download)")
+    d.add_argument("-o", "--dir", help="тека для збереження (типово ~/Downloads)")
     d.add_argument("--overwrite", action="store_true", help="перезавантажувати існуючі")
     d.add_argument("--url-only", action="store_true",
                    help="лише надрукувати прямі MP4-URL")

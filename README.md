@@ -1,9 +1,9 @@
-# HDrezka CLI для Synology
+# HDrezka CLI
 
 Інтерактивний консольний завантажувач фільмів/серіалів з HDrezka: вибір
 озвучки, максимальна доступна якість (з урахуванням Premium-акаунта), серії,
-субтитри, докачування після обриву. Лише stdlib Python 3.8+, працює прямо
-на DSM.
+субтитри, докачування після обриву. Лише stdlib Python 3.8+, працює
+на будь-якій системі, де є Python.
 
 Запуск без аргументів — інтерактивний режим: питає назву/URL, озвучку, якість
 і (для серіалу) сезон/серії. HDrezka віддає прямі MP4-посилання на CDN
@@ -13,13 +13,9 @@
 Premium-акаунта CDN віддає замість фільму короткий тизер (~7.6 MB). Скрипт
 такі якості в режимі `best` пропускає і бере найвищу звичайну (зазвичай 1080p).
 
-## Запуск на NAS
-
-Файли лежать у `/volume1/docker/opencode/home/opencode/hdrezka/`.
+## Запуск
 
 ```bash
-cd /volume1/docker/opencode/home/opencode/hdrezka
-
 # інтерактивно: питає назву/URL, озвучку, якість, серії
 python3 hdrezka.py
 
@@ -42,22 +38,12 @@ python3 hdrezka.py download <url> -t "Дубляж" -q 1080p -s 1 -e 1-5 --subs 
 # увесь серіал
 python3 hdrezka.py download <url> --all --subs all
 
-# куди зберігати (типово /volume1/Download)
-python3 hdrezka.py download <url> -o /volume1/Download/Фільми
+# куди зберігати (типово ~/Downloads)
+python3 hdrezka.py download <url> -o ~/Videos/Фільми
 
 # лише прямі MP4-URL (для curl або інших завантажувачів)
 python3 hdrezka.py download <url> -t 1 -q 1080p --url-only > urls.txt
 ```
-
-Зручний аліас (за бажанням):
-
-```bash
-alias hz='python3 /volume1/docker/opencode/home/opencode/hdrezka/hdrezka.py'
-```
-
-Якщо зручніше запускати з контейнера opencode, шлях той самий:
-`/root/opencode/hdrezka/hdrezka.py` (але тека `/volume1/Download` доступна
-лише з хоста NAS, тому для запису туди запускайте на NAS).
 
 ## Premium / вхід
 
@@ -76,15 +62,14 @@ python3 hdrezka.py download <url> --cookies 'dle_user_id=...; dle_password=...'
 
 ## Дзеркала
 
-Типове дзеркало — `https://hdrezka.me` (перевірено: доступне з NAS). Якщо воно
+Типове дзеркало — `https://hdrezka.me`. Якщо воно
 не працює, є `--mirror https://...` або `HDREZKA_MIRROR`. Дзеркала за Anubis /
 Cloudflare (`rezka.ag`) скрипт не проходить — він скаже про це.
 
 ## Поведінка завантаження
 
 - Використовуються прямі MP4-лінки (кілька CDN-дзеркал, автоматичний fallback
-  при 502/обриві). Якщо потік є лише у HLS — `--url-only` виведе HLS-URL;
-  на DSM ffmpeg зібраний без h264-парсера, тому HLS-remux неможливий.
+  при 502/обриві). Якщо потік є лише у HLS — `--url-only` виведе HLS-URL.
 - Незавершений файл пишеться в `*.part` і докачується через HTTP Range після
   Ctrl-C/обриву; готовий файл перейменовується в `.mp4`.
 - Існуючі файли пропускаються (`--overwrite` — перезавантажити).
