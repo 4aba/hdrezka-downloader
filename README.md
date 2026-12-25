@@ -44,6 +44,11 @@ DOCKER_BUILDKIT=0 docker compose up -d --build
 sudo env DOCKER_BUILDKIT=0 docker-compose up -d --build
 ```
 
+У Synology Container Manager: Project → Create → Use existing
+docker-compose.yml → вибрати теку репозиторію. Container Manager не вміє
+клонувати Git-репозиторії сам: теку треба підготувати (`git clone`), а для
+оновлення — оновити файли в ній (`git pull`) і натиснути Action → Build.
+
 Томи: `/data` — `settings.json` і `tasks.json` (налаштування та черга
 переживають рестарт), `/downloads` — готові файли, `.part` і субтитри.
 Незавершені завантаження після рестарту стають у чергу і докачуються через
