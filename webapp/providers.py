@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """Провайдери завантажень і налаштування веб-інтерфейсу."""
+import base64
+import binascii
 import copy
+import html
+import http.cookiejar
+import itertools
 import json
 import os
 import posixpath
@@ -25,6 +30,10 @@ DEFAULT_SETTINGS = {
         "quality": "best",
         "codec_order": list(ytdlp.DEFAULT_CODEC_ORDER),
     },
+    "filmix": {
+        "mirror": "https://filmix.gg",
+        "quality": "best",
+    },
 }
 
 
@@ -46,6 +55,16 @@ def normalize_hdrezka_quality(value):
 def normalize_youtube_quality(value):
     text = str(value or "best").strip() or "best"
     ytdlp.format_selector(text)
+    return text
+
+
+FILMIX_QUALITIES = ("best", "480p", "720p")
+
+
+def normalize_filmix_quality(value):
+    text = str(value or "best").strip().lower() or "best"
+    if text not in FILMIX_QUALITIES:
+        raise ValueError("Некоректна бажана якість Filmix")
     return text
 
 
@@ -101,6 +120,7 @@ def create_download_dir(path):
 
 
 _HDREZKA_HOST_RE = re.compile(r"(^|\.)(hdrezka|rezka)\.", re.I)
+_FILMIX_HOST_RE = re.compile(r"(^|\.)filmix\.", re.I)
 
 
 def detect_provider(value, settings=None):
@@ -112,12 +132,19 @@ def detect_provider(value, settings=None):
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
     host = (parsed.hostname or "").lower()
-    mirror = ((settings or {}).get("hdrezka") or {}).get("mirror")
+    settings = settings or {}
+    mirror = (settings.get("hdrezka") or {}).get("mirror")
     mirror_host = (
         urllib.parse.urlsplit(mirror or hz.DEFAULT_MIRROR).hostname or ""
     ).lower()
     if host == mirror_host or _HDREZKA_HOST_RE.search(host):
         return "hdrezka"
+    fm_mirror = (settings.get("filmix") or {}).get("mirror")
+    fm_mirror_host = (
+        urllib.parse.urlsplit(fm_mirror or DEFAULT_SETTINGS["filmix"]["mirror"]).hostname or ""
+    ).lower()
+    if host == fm_mirror_host or _FILMIX_HOST_RE.search(host) or host == "filmixapp.cyou":
+        return "filmix"
     return None
 
 
@@ -185,6 +212,15 @@ class SettingsStore:
             yt["codec_order"] = ytdlp.normalize_codec_order(yt.get("codec_order"))
         except ValueError:
             yt["codec_order"] = list(ytdlp.DEFAULT_CODEC_ORDER)
+        fm = self.settings.setdefault("filmix", dict(DEFAULT_SETTINGS["filmix"]))
+        try:
+            fm["mirror"] = normalize_mirror(fm.get("mirror"))
+        except ValueError:
+            fm["mirror"] = DEFAULT_SETTINGS["filmix"]["mirror"]
+        try:
+            fm["quality"] = normalize_filmix_quality(fm.get("quality"))
+        except ValueError:
+            fm["quality"] = "best"
 
     def _save_locked(self):
         tmp = self.path + ".tmp"
@@ -254,6 +290,13 @@ class SettingsStore:
                 if "codec_order" in yt_new:
                     yt["codec_order"] = ytdlp.normalize_codec_order(
                         yt_new.get("codec_order"))
+            fm_new = payload.get("filmix")
+            if isinstance(fm_new, dict):
+                fm = data.setdefault("filmix", dict(DEFAULT_SETTINGS["filmix"]))
+                if "mirror" in fm_new:
+                    fm["mirror"] = normalize_mirror(fm_new.get("mirror"))
+                if "quality" in fm_new:
+                    fm["quality"] = normalize_filmix_quality(fm_new.get("quality"))
             self.settings = data
             self._save_locked()
             return self._public_locked()
@@ -760,6 +803,664 @@ class YoutubeProvider:
 
 
 # --------------------------------------------------------------------------
+# Filmix (сайтовий player-data + #2-декодер; пошук через мобільний API)
+# --------------------------------------------------------------------------
+
+FILMIX_DEFAULT_MIRROR = "https://filmix.gg"
+FILMIX_SEARCH_API = "http://filmixapp.cyou/api/v2"
+FILMIX_DEVICE = {
+    "user_dev_id": "abcdef0123456789",
+    "user_dev_name": "hdrezka-web",
+    "user_dev_vendor": "Xiaomi",
+    "user_dev_os": "11",
+    "user_dev_apk": "2.0.9",
+}
+FILMIX_MAX_QUALITY = 720
+FILMIX_GARBAGE_CHUNKS = (
+    "MTluMWlLQnI4OXVic2tTNXpU",
+    "Mm93S0RVb0d6c3VMTkV5aE54",
+    "SURhQnQwOEM5V2Y3bFlyMGVI",
+    "bE5qSTlWNVUxZ01uc3h0NFFy",
+    "bzl3UHQwaWk0MkdXZVM3TDdB",
+)
+_FILMIX_FILE_RE = re.compile(r"\[([^\]]+)\]([^,\[]+)")
+
+
+def _remove_filmix_chunk(text, chunk):
+    if chunk in text:
+        return text.replace(chunk, "", 1), True
+    floor = max(4, len(chunk) // 4)
+    for k in range(len(chunk) - 1, floor - 1, -1):
+        prefix, suffix = chunk[:k], chunk[k:]
+        pi = text.find(prefix)
+        if pi < 0:
+            continue
+        si = text.find(suffix, pi + len(prefix))
+        if si < 0:
+            continue
+        return text[:pi] + text[pi + len(prefix):si] + text[si + len(suffix):], True
+    return text, False
+
+
+def filmix_decode(encoded):
+    text = str(encoded or "").strip()
+    if not text.startswith("#2"):
+        raise ValueError("Filmix: рядок не у форматі #2")
+    text = re.sub(r"[:<]", "", text[2:])
+    remaining = list(FILMIX_GARBAGE_CHUNKS)
+    while remaining:
+        progressed = False
+        for chunk in list(remaining):
+            if chunk in text:
+                text = text.replace(chunk, "", 1)
+                remaining.remove(chunk)
+                progressed = True
+        if not progressed:
+            break
+    if remaining:
+        for order in itertools.permutations(remaining):
+            candidate = text
+            ok = True
+            for chunk in order:
+                candidate, found = _remove_filmix_chunk(candidate, chunk)
+                if not found:
+                    ok = False
+                    break
+            if ok:
+                text = candidate
+                remaining = []
+                break
+        else:
+            raise ValueError("Filmix: не вдалося декодувати #2 (маркери могли змінитися)")
+    pad = (-len(text)) % 4
+    if pad:
+        text += "=" * pad
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise ValueError("Filmix: помилка base64 у #2: %s" % e)
+    for byte in raw:
+        if byte < 0x20 and byte not in (9, 10, 13) or byte == 0x7F:
+            raise ValueError("Filmix: декодований #2 містить керуючі байти")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError("Filmix: #2 не є текстом UTF-8: %s" % e)
+
+
+def _filmix_label_to_quality(label):
+    norm = str(label or "").strip().upper()
+    if "4K" in norm or "UHD" in norm:
+        return 2160
+    match = re.search(r"\d+", norm)
+    if match:
+        value = int(match.group(0))
+        if value > 0:
+            return value
+    return None
+
+
+def parse_filmix_file_field(raw):
+    out = {}
+    for match in _FILMIX_FILE_RE.finditer(str(raw or "")):
+        quality = _filmix_label_to_quality(match.group(1))
+        if quality:
+            out[quality] = match.group(2).strip()
+    return out
+
+
+def parse_filmix_manifest(data):
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("Filmix: порожній manifest")
+    entries = [item for item in data if isinstance(item, dict)]
+    if not entries:
+        raise RuntimeError("Filmix: manifest не містить записів")
+    has_folder = any(isinstance(item.get("folder"), list) and item["folder"]
+                     for item in entries)
+    if not has_folder:
+        entry = entries[0]
+        qualities = parse_filmix_file_field(entry.get("file") or "")
+        if not qualities:
+            raise RuntimeError("Filmix: у manifest немає якостей")
+        return {
+            "movie": {
+                "title": str(entry.get("title") or "").strip(),
+                "id": str(entry.get("id") or "").strip(),
+                "qualities": qualities,
+            },
+            "seasons": None,
+        }
+    seasons = {}
+    for index, season in enumerate(entries):
+        title = str(season.get("title") or "").strip()
+        match = re.search(r"\d+", title)
+        season_num = int(match.group(0)) if match else index + 1
+        episodes = {}
+        folder = season.get("folder")
+        if not isinstance(folder, list):
+            continue
+        for ep_index, ep in enumerate(folder):
+            if not isinstance(ep, dict):
+                continue
+            ep_title = str(ep.get("title") or "").strip()
+            ep_id = str(ep.get("id") or "").strip()
+            qualities = parse_filmix_file_field(ep.get("file") or "")
+            if not qualities:
+                continue
+            em = re.match(r"^s\d+e(\d+)$", ep_id, re.I)
+            if not em:
+                em = re.search(r"(?:серия|эпизод|episode|ep)\s*(\d+)", ep_title, re.I)
+            ep_num = int(em.group(1)) if em else ep_index + 1
+            episodes[ep_num] = {
+                "title": ep_title or ep_id or ("Серія %d" % ep_num),
+                "id": ep_id,
+                "qualities": qualities,
+            }
+        if episodes:
+            seasons[season_num] = {
+                "name": title or ("Сезон %d" % season_num),
+                "episodes": episodes,
+            }
+    if not seasons:
+        raise RuntimeError("Filmix: manifest не містить серій")
+    return {"movie": None, "seasons": seasons}
+
+
+def parse_filmix_manifest_text(raw_json):
+    try:
+        data = json.loads(raw_json)
+    except ValueError as e:
+        raise RuntimeError("Filmix: некоректний JSON manifest: %s" % e)
+    return parse_filmix_manifest(data)
+
+
+def filmix_quality_name(quality):
+    if quality >= 2160:
+        return "4K"
+    return "%dp" % quality
+
+
+def filmix_select_quality(qualities, requested="best"):
+    available = sorted(q for q in qualities if q <= FILMIX_MAX_QUALITY)
+    if not available:
+        raise RuntimeError(
+            "Filmix: немає якості до %dp (вищі доступні лише з Pro-акаунтом)" %
+            FILMIX_MAX_QUALITY)
+    req = str(requested or "best").strip().lower()
+    if req in ("", "best", "max", "auto"):
+        return max(available)
+    match = re.match(r"^(\d+)(?:p)?$", req)
+    if not match:
+        raise ValueError("Некоректна бажана якість Filmix: %s" % requested)
+    want = int(match.group(1))
+    if want > FILMIX_MAX_QUALITY:
+        raise RuntimeError(
+            "Filmix: якість %dp доступна лише з Pro-акаунтом; оберіть до %dp" %
+            (want, FILMIX_MAX_QUALITY))
+    if want in qualities:
+        return want
+    lower = [q for q in available if q <= want]
+    if lower:
+        return max(lower)
+    raise RuntimeError("Filmix: якість %dp недоступна. Доступні: %s" % (
+        want, ", ".join(filmix_quality_name(q) for q in available)))
+
+
+def _decode_filmix_bytes(raw, charset=None):
+    if charset:
+        try:
+            return raw.decode(charset)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1251", "replace")
+
+
+def _meta_content(doc, prop):
+    for tag in re.findall(r"<meta\b[^>]*>", doc, re.I):
+        if re.search(r'(?:property|name)=["\']%s["\']' % re.escape(prop), tag, re.I):
+            match = re.search(r'content=["\']([^"\']*)["\']', tag, re.I)
+            if match:
+                return html.unescape(match.group(1))
+    return ""
+
+
+def parse_filmix_page(doc, final_url):
+    og_title = _meta_content(doc, "og:title").strip()
+    title_tag = ""
+    match = re.search(r"<title[^>]*>(.*?)</title>", doc, re.I | re.S)
+    if match:
+        title_tag = html.unescape(re.sub(r"\s+", " ", match.group(1))).strip()
+    raw_title = og_title or title_tag
+    year = ""
+    ym = re.search(
+        r'itemprop=["\']copyrightYear["\'][^>]*>\s*((?:19|20)\d{2})', doc, re.I)
+    if not ym:
+        ym = re.search(r"Год:.*?((?:19|20)\d{2})", doc, re.I | re.S)
+    if not ym:
+        for source in (og_title, title_tag):
+            ym = re.search(r"\b((?:19|20)\d{2})\b", source)
+            if ym:
+                break
+    if ym:
+        year = ym.group(1)
+    title = re.split(r"\s+смотреть\b", raw_title, maxsplit=1)[0].strip()
+    title = re.sub(r"\s*\(\s*(?:19|20)\d{2}\s*\)\s*$", "", title).strip()
+    if not title:
+        title = title_tag or "Filmix"
+    path = urllib.parse.urlsplit(final_url).path
+    series = bool(re.search(r"/seria(?:/|$)", path, re.I)) or bool(
+        re.search(r"сериал|сезон", raw_title, re.I))
+    return {"title": title, "year": year, "series": series}
+
+
+def extract_filmix_post_id(url):
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return None
+    match = re.search(r"/(\d+)-[^/]*\.html", parsed.path, re.I)
+    if match:
+        return int(match.group(1))
+    match = re.match(r"^/play/(\d+)/?$", parsed.path, re.I)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+class FilmixClient:
+    """Сесія сайту Filmix (cookie jar + браузерні заголовки)."""
+
+    def __init__(self, mirror=FILMIX_DEFAULT_MIRROR, timeout=30):
+        self.mirror = normalize_mirror(mirror)
+        self.timeout = timeout
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar))
+        self.headers = {
+            "User-Agent": hz.UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ru-RU,ru;q=0.9,uk;q=0.8,en;q=0.7",
+        }
+
+    def open(self, req):
+        return self.opener.open(req, timeout=self.timeout)
+
+    def get_text(self, url, headers=None, limit=2 * 1024 * 1024):
+        merged = dict(self.headers)
+        if headers:
+            merged.update(headers)
+        req = urllib.request.Request(url, headers=merged)
+        with self.open(req) as resp:
+            raw = resp.read(limit)
+            final = resp.geturl()
+            charset = None
+            try:
+                charset = resp.headers.get_content_charset()
+            except Exception:
+                charset = None
+        return _decode_filmix_bytes(raw, charset), final
+
+    def load_post_page(self, page_url):
+        return self.get_text(page_url, limit=4 * 1024 * 1024)
+
+    def player_data(self, post_id, referer=""):
+        if not referer:
+            _, referer = self.load_post_page("%s/play/%s" % (self.mirror, post_id))
+        parsed = urllib.parse.urlsplit(self.mirror)
+        origin = "%s://%s" % (parsed.scheme, parsed.netloc)
+        headers = dict(self.headers)
+        headers.update({
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": origin,
+            "Referer": referer,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept": "application/json, text/plain, */*",
+        })
+        form = urllib.parse.urlencode({
+            "post_id": str(post_id), "showfull": "true"}).encode("utf-8")
+        target = "%s/api/movies/player-data?t=%d" % (
+            self.mirror, int(time.time() * 1000))
+        req = urllib.request.Request(target, data=form, headers=headers, method="POST")
+        with self.open(req) as resp:
+            raw = resp.read(4 * 1024 * 1024)
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            raise RuntimeError("Filmix: некоректна відповідь player-data")
+        if not isinstance(payload, dict) or payload.get("type") != "success":
+            raise RuntimeError("Filmix: player-data повернув помилку")
+        message = payload.get("message")
+        tr = (message or {}).get("translations") if isinstance(message, dict) else None
+        if not isinstance(tr, dict):
+            raise RuntimeError("Filmix: player-data без translations")
+        if tr.get("lv"):
+            raise RuntimeError("Filmix: контент заблоковано правовласником")
+        video = tr.get("video")
+        if not isinstance(video, dict) or not video:
+            raise RuntimeError(
+                "Filmix: player-data не повернув озвучок (сторінка не прогріта "
+                "або контент недоступний)")
+        return {str(name): str(value) for name, value in video.items()
+                if isinstance(value, str)}
+
+    def fetch_playlist(self, encoded, referer=""):
+        decoded = filmix_decode(encoded).strip()
+        if decoded.startswith("["):
+            qualities = parse_filmix_file_field(decoded)
+            if not qualities:
+                raise RuntimeError("Filmix: у відповіді немає якостей")
+            return {
+                "movie": {"title": "", "id": "", "qualities": qualities},
+                "seasons": None,
+            }
+        headers = {"Accept": "*/*"}
+        if referer:
+            headers["Referer"] = referer
+        body, _ = self.get_text(decoded, headers=headers, limit=8 * 1024 * 1024)
+        return parse_filmix_manifest_text(filmix_decode(body.strip()))
+
+
+def make_filmix_client(settings):
+    fm = (settings or {}).get("filmix") or {}
+    return FilmixClient(fm.get("mirror") or FILMIX_DEFAULT_MIRROR, timeout=30)
+
+
+def test_filmix_mirror(mirror):
+    value = normalize_mirror(mirror)
+    started = time.monotonic()
+    client = FilmixClient(value, timeout=20)
+    text, _ = client.get_text(value + "/", limit=64 * 1024)
+    if not text.strip():
+        raise RuntimeError("Дзеркало Filmix повернуло порожню сторінку")
+    ms = int((time.monotonic() - started) * 1000)
+    return {"ok": True, "latency_ms": ms,
+            "message": "Дзеркало Filmix доступне (%d мс)" % ms}
+
+
+def filmix_search(query):
+    text = str(query or "").strip()
+    if not text:
+        raise ValueError("Вкажіть назву або URL")
+    params = dict(FILMIX_DEVICE)
+    params["story"] = text
+    url = "%s/search?%s" % (FILMIX_SEARCH_API, urllib.parse.urlencode(params))
+    req = urllib.request.Request(url, headers={"User-Agent": ""})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read(4 * 1024 * 1024)
+    except urllib.error.URLError as e:
+        raise RuntimeError("Filmix: пошук недоступний: %s" % e)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise RuntimeError("Filmix: некоректна відповідь пошуку")
+    if not isinstance(data, list):
+        message = data.get("message") if isinstance(data, dict) else ""
+        raise RuntimeError("Filmix: пошук не вдався" + (": %s" % message if message else ""))
+    return [item for item in data if isinstance(item, dict)]
+
+
+def _filmix_translators(video_map):
+    translators = [{"id": name, "name": name} for name in video_map]
+    return sorted_translations(translators)
+
+
+def _filmix_formats(playlist):
+    if playlist.get("movie"):
+        qualities = set(playlist["movie"].get("qualities") or {})
+    else:
+        qualities = set()
+        for season in (playlist.get("seasons") or {}).values():
+            for episode in (season.get("episodes") or {}).values():
+                qualities.update((episode.get("qualities") or {}).keys())
+    available = sorted((q for q in qualities if q <= FILMIX_MAX_QUALITY), reverse=True)
+    if not available:
+        raise RuntimeError(
+            "Filmix: немає якостей до %dp (вищі доступні лише з Pro-акаунтом)" %
+            FILMIX_MAX_QUALITY)
+    return [{"name": filmix_quality_name(q), "premium": False, "hls_only": False}
+            for q in available]
+
+
+class FilmixProvider:
+    name = "filmix"
+
+    def resolve(self, settings, payload):
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise ValueError("Вкажіть назву або URL")
+        if re.match(r"^https?://", query, re.I):
+            return {"kind": "video", "video": self._load_video(settings, query)}
+        results = filmix_search(query)
+        if not results:
+            raise RuntimeError("Нічого не знайдено за запитом %r" % query)
+        if len(results) == 1:
+            url = self._result_url(settings, results[0])
+            if not url:
+                raise RuntimeError("Filmix: результат пошуку без URL")
+            return {"kind": "video", "video": self._load_video(settings, url)}
+        items = []
+        for item in results[:30]:
+            url = self._result_url(settings, item)
+            if not url:
+                continue
+            title = str(item.get("title") or "").strip() or url
+            parts = []
+            if item.get("year"):
+                parts.append(str(item["year"]))
+            if item.get("section") == 7:
+                parts.append("серіал")
+            if item.get("quality"):
+                parts.append(str(item["quality"]))
+            items.append({"title": title, "info": " · ".join(parts), "url": url})
+        if not items:
+            raise RuntimeError("Нічого не знайдено за запитом %r" % query)
+        return {"kind": "results", "items": items}
+
+    def _result_url(self, settings, item):
+        try:
+            post_id = int(item.get("id"))
+        except (TypeError, ValueError):
+            return ""
+        alt = str(item.get("alt_name") or "").strip()
+        if not alt:
+            fm = (settings or {}).get("filmix") or {}
+            mirror = fm.get("mirror") or FILMIX_DEFAULT_MIRROR
+            return "%s/play/%d" % (mirror, post_id)
+        fm = (settings or {}).get("filmix") or {}
+        mirror = (fm.get("mirror") or FILMIX_DEFAULT_MIRROR).rstrip("/")
+        kind = "seria" if item.get("section") == 7 else "film"
+        return "%s/%s/%d-%s.html" % (mirror, kind, post_id, alt)
+
+    def _load_video(self, settings, page_url):
+        url = validate_direct_url(page_url)
+        client = make_filmix_client(settings)
+        text, final = client.load_post_page(url)
+        post_id = extract_filmix_post_id(final) or extract_filmix_post_id(url)
+        if not post_id:
+            raise ValueError("Не вдалося визначити ID відео Filmix з URL")
+        info = parse_filmix_page(text, final)
+        video_map = client.player_data(post_id, referer=final)
+        translators = _filmix_translators(video_map)
+        default_id = translators[0]["id"] if translators else ""
+        return {
+            "provider": self.name,
+            "url": final,
+            "title": info["title"],
+            "orig": "",
+            "year": info["year"],
+            "series": bool(info["series"]),
+            "translators": translators,
+            "default_translator": default_id,
+        }
+
+    def _load_playlist(self, settings, page_url, translator_id, translator_name=""):
+        url = validate_direct_url(page_url)
+        client = make_filmix_client(settings)
+        text, final = client.load_post_page(url)
+        post_id = extract_filmix_post_id(final) or extract_filmix_post_id(url)
+        if not post_id:
+            raise ValueError("Не вдалося визначити ID відео Filmix з URL")
+        info = parse_filmix_page(text, final)
+        video_map = client.player_data(post_id, referer=final)
+        tid = str(translator_id or "")
+        if not tid:
+            translators = _filmix_translators(video_map)
+            tid = translators[0]["id"] if translators else ""
+        if tid not in video_map:
+            raise RuntimeError("Озвучку «%s» не знайдено на сторінці" %
+                               (translator_name or tid))
+        playlist = client.fetch_playlist(video_map[tid], referer=final)
+        return client, final, post_id, info, tid, playlist
+
+    def stream(self, settings, payload):
+        page_url = str(payload.get("url") or "").strip()
+        if not page_url:
+            raise ValueError("Немає URL відео")
+        _, final, _, _, _, playlist = self._load_playlist(
+            settings, page_url, payload.get("translator_id"),
+            payload.get("translator_name", ""))
+        formats = _filmix_formats(playlist)
+        seasons_out = []
+        default_season = None
+        default_episode = None
+        seasons = playlist.get("seasons")
+        if seasons:
+            for season_num in sorted(seasons):
+                season = seasons[season_num]
+                seasons_out.append({
+                    "season": season_num,
+                    "name": season.get("name") or ("Сезон %d" % season_num),
+                    "episodes": len(season.get("episodes") or {}),
+                })
+            default_season = sorted(seasons)[0]
+            eps = sorted(seasons[default_season].get("episodes") or {})
+            default_episode = eps[0] if eps else None
+        return {
+            "formats": formats,
+            "subtitles": [],
+            "seasons": seasons_out,
+            "default_season": default_season,
+            "default_episode": default_episode,
+        }
+
+    def build_tasks(self, settings, payload):
+        page_url = str(payload.get("url") or "").strip()
+        if not page_url:
+            raise ValueError("Немає URL відео")
+        fm_settings = settings.get("filmix") or {}
+        quality = str(payload.get("quality") or fm_settings.get("quality")
+                      or "best").strip() or "best"
+        translator_id = str(payload.get("translator_id") or "")
+        if not translator_id:
+            raise RuntimeError("Оберіть озвучку")
+        _, final, post_id, info, tid, playlist = self._load_playlist(
+            settings, page_url, translator_id)
+        seasons = playlist.get("seasons")
+        if seasons:
+            selection = {}
+            for season_num, season in seasons.items():
+                selection[season_num] = {
+                    "name": season.get("name") or ("Сезон %d" % season_num),
+                    "episodes": {
+                        ep_num: ep.get("title") or ""
+                        for ep_num, ep in (season.get("episodes") or {}).items()
+                    },
+                }
+            pairs = select_episode_pairs(
+                selection, payload.get("season", "all"),
+                payload.get("episodes", "all"))
+            first_entry = seasons[pairs[0][0]]["episodes"][pairs[0][1]]
+        else:
+            pairs = [(None, None, "")]
+            movie = playlist.get("movie")
+            if not movie:
+                raise RuntimeError("Filmix: не знайдено відео")
+            first_entry = movie
+        filmix_select_quality(first_entry.get("qualities") or {}, quality)
+        base = info["title"]
+        if info.get("year"):
+            base = "%s (%s)" % (base, info["year"])
+        series = bool(seasons)
+        series_dir = hz.sanitize_filename(base) if series else ""
+        source_url = final
+        tasks = []
+        for season, episode, episode_title in pairs:
+            if series:
+                name_base = "%s - S%02dE%02d" % (base, season, episode)
+                title = name_base
+                if episode_title:
+                    title += " — " + episode_title
+            else:
+                name_base = base
+                title = base
+            tasks.append({
+                "provider": self.name,
+                "title": title,
+                "name_base": name_base,
+                "series_dir": series_dir,
+                "source_url": source_url,
+                "post_id": post_id,
+                "translator_id": tid,
+                "translator_name": tid,
+                "quality": quality,
+                "season": season,
+                "episode": episode,
+                "subs": [],
+            })
+        return tasks
+
+    def prepare(self, settings, task):
+        fm_settings = settings.get("filmix") or {}
+        page_url = str(task.get("source_url") or "").strip()
+        if not page_url:
+            raise ValueError("Немає URL відео")
+        tid = str(task.get("translator_id") or "")
+        client, final, _, _, tid, playlist = self._load_playlist(
+            settings, page_url, tid, task.get("translator_name", ""))
+        seasons = playlist.get("seasons")
+        if seasons:
+            try:
+                season = int(task.get("season"))
+                episode = int(task.get("episode"))
+            except (TypeError, ValueError):
+                raise RuntimeError("Некоректний сезон або серія")
+            sea = seasons.get(season)
+            if not sea or episode not in (sea.get("episodes") or {}):
+                raise RuntimeError("У сезоні %d немає серії %s" % (season, episode))
+            entry = sea["episodes"][episode]
+        else:
+            entry = playlist.get("movie")
+            if not entry:
+                raise RuntimeError("Filmix: не знайдено відео")
+        requested = task.get("quality") or fm_settings.get("quality") or "best"
+        quality = filmix_select_quality(entry.get("qualities") or {}, requested)
+        url = entry["qualities"][quality]
+        qname = filmix_quality_name(quality)
+        translator_name = task.get("translator_name") or tid
+        filename = hz.sanitize_filename("%s - %s [%s].mp4" % (
+            task.get("name_base") or task.get("title") or "video",
+            translator_name, qname))
+        folder = task.get("series_dir") or ""
+        dest_rel = posixpath.join(folder, filename) if folder else filename
+        return {
+            "urls": [url],
+            "referer": final,
+            "opener": client.open,
+            "dest_rel": dest_rel,
+            "subtitles": [],
+            "actual_quality": qname,
+            "file_name": filename,
+            "title": task.get("title") or filename,
+        }
+
+
+# --------------------------------------------------------------------------
 # Прямий URL
 # --------------------------------------------------------------------------
 
@@ -916,6 +1617,7 @@ class DirectProvider:
 PROVIDERS = {
     HdrezkaProvider.name: HdrezkaProvider(),
     YoutubeProvider.name: YoutubeProvider(),
+    FilmixProvider.name: FilmixProvider(),
     DirectProvider.name: DirectProvider(),
 }
 

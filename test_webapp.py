@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Тести веб-версії HDrezka Downloader (stdlib unittest)."""
+import base64
 import hashlib
 import io
 import json
@@ -73,6 +74,102 @@ class ProviderHelpersTests(unittest.TestCase):
             provider.build_tasks({}, {"url": "ftp://example.com/a.mp4"})
 
 
+def _filmix_encode(payload, split=False):
+    b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+    chunks = providers.FILMIX_GARBAGE_CHUNKS
+    if split:
+        body = ("".join(g[:7] for g in chunks) + b64[:5] + ":<:" +
+                b64[5:] + "".join(g[7:] for g in chunks))
+    else:
+        body = (chunks[0] + b64[:3] + ":<:" + chunks[1] + b64[3:] +
+                chunks[2] + chunks[3] + chunks[4])
+    return "#2" + body
+
+
+class FilmixHelpersTests(unittest.TestCase):
+    def test_decode_contiguous_and_split_chunks(self):
+        payload = '[480p]https://cdn.example/a_480.mp4,[720p]https://cdn.example/a_720.mp4'
+        self.assertEqual(
+            providers.filmix_decode(_filmix_encode(payload)), payload)
+        self.assertEqual(
+            providers.filmix_decode(_filmix_encode(payload, split=True)), payload)
+        with self.assertRaises(ValueError):
+            providers.filmix_decode("plain-string")
+        broken = _filmix_encode(payload).replace(
+            providers.FILMIX_GARBAGE_CHUNKS[0], "", 1)
+        with self.assertRaises(ValueError):
+            providers.filmix_decode(broken)
+
+    def test_parse_file_field_and_manifest(self):
+        field = ("[480p]https://cdn/a_480.mp4,[720p]https://cdn/a_720.mp4,"
+                 "[4K UHD]https://cdn/a_2160.mp4")
+        self.assertEqual(providers.parse_filmix_file_field(field), {
+            480: "https://cdn/a_480.mp4",
+            720: "https://cdn/a_720.mp4",
+            2160: "https://cdn/a_2160.mp4",
+        })
+        movie = providers.parse_filmix_manifest([
+            {"title": "", "id": "", "file": field}])
+        self.assertIsNone(movie["seasons"])
+        self.assertEqual(movie["movie"]["qualities"][720], "https://cdn/a_720.mp4")
+        series = providers.parse_filmix_manifest([
+            {"title": " Сезон 1", "folder": [
+                {"title": "Серия 1 (Сезон 1)", "id": "s1e1",
+                 "file": "[480p]https://cdn/s01e01_480.mp4,[720p]https://cdn/s01e01_720.mp4"},
+                {"title": "Серия 2 (Сезон 1)", "id": "s1e2",
+                 "file": "[480p]https://cdn/s01e02_480.mp4"},
+            ]},
+            {"title": " Сезон 2", "folder": [
+                {"title": "Серия 1 (Сезон 2)", "id": "s2e1",
+                 "file": "[720p]https://cdn/s02e01_720.mp4"},
+            ]},
+        ])
+        self.assertEqual(sorted(series["seasons"]), [1, 2])
+        self.assertEqual(sorted(series["seasons"][1]["episodes"]), [1, 2])
+        self.assertEqual(
+            series["seasons"][1]["episodes"][1]["qualities"][720],
+            "https://cdn/s01e01_720.mp4")
+        with self.assertRaises(RuntimeError):
+            providers.parse_filmix_manifest([])
+        with self.assertRaises(RuntimeError):
+            providers.parse_filmix_manifest([{"title": "empty", "file": ""}])
+
+    def test_select_quality_limits_to_720p(self):
+        qualities = {480: "u480", 720: "u720", 1080: "u1080"}
+        self.assertEqual(providers.filmix_select_quality(qualities, "best"), 720)
+        self.assertEqual(providers.filmix_select_quality(qualities, "720p"), 720)
+        self.assertEqual(providers.filmix_select_quality(qualities, "480p"), 480)
+        self.assertEqual(
+            providers.filmix_select_quality({480: "u480", 720: "u720"}, "720p"), 720)
+        self.assertEqual(
+            providers.filmix_select_quality({480: "u480"}, "720p"), 480)
+        with self.assertRaises(RuntimeError):
+            providers.filmix_select_quality(qualities, "1080p")
+        with self.assertRaises(RuntimeError):
+            providers.filmix_select_quality({1080: "u1080"}, "best")
+        with self.assertRaises(ValueError):
+            providers.filmix_select_quality(qualities, "bad")
+
+    def test_page_info_and_post_id(self):
+        url = "https://filmix.gg/mults/semejnye/35526-v-zhil-byl-pes-eter-1982.html"
+        self.assertEqual(providers.extract_filmix_post_id(url), 35526)
+        self.assertEqual(
+            providers.extract_filmix_post_id("https://filmix.gg/play/134276"), 134276)
+        self.assertIsNone(providers.extract_filmix_post_id("https://filmix.gg/"))
+        doc = ('<html><head><title>Жил-был пёс смотреть онлайн, 1982</title>'
+               '<meta property="og:title" content="Жил-был пёс"></head><body>'
+               '<span class="label">Год:</span><a itemprop="copyrightYear">1982</a>'
+               '</body></html>')
+        info = providers.parse_filmix_page(doc, url)
+        self.assertEqual(info, {"title": "Жил-был пёс", "year": "1982", "series": False})
+        play_doc = ('<meta content="Эйфория (2019) смотреть сериал" property="og:title">')
+        info = providers.parse_filmix_page(
+            play_doc, "https://filmix.gg/play/134276")
+        self.assertEqual(info["title"], "Эйфория")
+        self.assertEqual(info["year"], "2019")
+        self.assertTrue(info["series"])
+
+
 class SettingsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -119,6 +216,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(public["youtube"]["quality"], "best")
         self.assertEqual(public["youtube"]["codec_order"],
                          ytdlp.DEFAULT_CODEC_ORDER)
+        self.assertEqual(public["filmix"]["mirror"], "https://filmix.gg")
+        self.assertEqual(public["filmix"]["quality"], "best")
 
         missing = os.path.join(self.tmp, "new-downloads")
         with self.assertRaises(ValueError):
@@ -136,11 +235,14 @@ class SettingsTests(unittest.TestCase):
             "hdrezka": {"quality": "720p"},
             "youtube": {"quality": "1080p",
                         "codec_order": ["hevc", "av1", "vp9", "h264"]},
+            "filmix": {"mirror": "https://filmix.my/", "quality": "720p"},
         })
         self.assertEqual(public["general"]["download_dir"], missing)
         self.assertEqual(public["hdrezka"]["quality"], "720p")
         self.assertEqual(public["youtube"]["quality"], "1080p")
         self.assertEqual(public["youtube"]["codec_order"][0], "hevc")
+        self.assertEqual(public["filmix"]["mirror"], "https://filmix.my")
+        self.assertEqual(public["filmix"]["quality"], "720p")
 
         with self.assertRaises(ValueError):
             store.update({"general": {"download_dir": "relative/path"}})
@@ -148,6 +250,10 @@ class SettingsTests(unittest.TestCase):
             store.update({"youtube": {"quality": "bad"}})
         with self.assertRaises(ValueError):
             store.update({"youtube": {"codec_order": ["av1", "bogus"]}})
+        with self.assertRaises(ValueError):
+            store.update({"filmix": {"quality": "1080p"}})
+        with self.assertRaises(ValueError):
+            store.update({"filmix": {"mirror": "ftp://filmix.gg"}})
 
 
 class _RangeFileHandler(BaseHTTPRequestHandler):
@@ -381,9 +487,237 @@ class WebAppIntegrationTests(unittest.TestCase):
         self.assertEqual(providers.detect_provider(
             "https://mirror.example/x", {"hdrezka": {"mirror": "https://mirror.example"}}),
             "hdrezka")
+        self.assertEqual(providers.detect_provider(
+            "https://filmix.gg/mults/semejnye/35526-v-zhil-byl-pes-eter-1982.html",
+            {}), "filmix")
+        self.assertEqual(providers.detect_provider(
+            "https://filmix.my/film/1-x.html", {}), "filmix")
+        self.assertEqual(providers.detect_provider(
+            "https://mirror.example/x", {"filmix": {"mirror": "https://mirror.example"}}),
+            "filmix")
         self.assertIsNone(providers.detect_provider(
             "https://example.com/file.mp4", {}))
         self.assertIsNone(providers.detect_provider("just text", {}))
+
+
+class _FakeFilmixClient:
+    def __init__(self, page, final_url, video_map, playlists):
+        self.page = page
+        self.final_url = final_url
+        self.video_map = video_map
+        self.playlists = playlists
+        self.calls = []
+
+    def open(self, req):
+        return urllib.request.urlopen(req, timeout=10)
+
+    def load_post_page(self, page_url):
+        self.calls.append(("page", page_url))
+        return self.page, self.final_url
+
+    def player_data(self, post_id, referer=""):
+        self.calls.append(("player", post_id, referer))
+        return dict(self.video_map)
+
+    def fetch_playlist(self, encoded, referer=""):
+        self.calls.append(("playlist", encoded, referer))
+        return self.playlists[encoded]
+
+
+class FilmixProviderTests(unittest.TestCase):
+    MOVIE_URL = "https://filmix.gg/mults/semejnye/35526-v-zhil-byl-pes-eter-1982.html"
+    MOVIE_PAGE = ('<title>Жил-был пёс смотреть онлайн, 1982</title>'
+                  '<meta property="og:title" content="Жил-был пёс">'
+                  '<a itemprop="copyrightYear">1982</a>')
+    SERIES_URL = "https://filmix.gg/seria/drama/134276-v-euforiua-2019.html"
+    SERIES_PAGE = ('<title>Эйфория смотреть онлайн с 1 по 3 сезон, 2026</title>'
+                   '<meta property="og:title" content="Эйфория">'
+                   '<a itemprop="copyrightYear">2019</a>')
+
+    def _movie_client(self):
+        video_map = {
+            "Оригинал": "enc-orig",
+            "Дубляж, Аматор [1080, Ukr]": "enc-ukr",
+        }
+        playlists = {
+            "enc-orig": {"movie": {
+                "title": "", "id": "",
+                "qualities": {480: "https://cdn/orig_480.mp4"}},
+                "seasons": None},
+            "enc-ukr": {"movie": {
+                "title": "", "id": "",
+                "qualities": {
+                    480: "https://cdn/ukr_480.mp4",
+                    720: "https://cdn/ukr_720.mp4",
+                    1080: "https://cdn/ukr_1080.mp4"}},
+                "seasons": None},
+        }
+        return _FakeFilmixClient(
+            self.MOVIE_PAGE, self.MOVIE_URL, video_map, playlists)
+
+    def _series_client(self):
+        video_map = {"Syncmer HBO": "enc-sync"}
+        ep = lambda q: {480: "https://cdn/e_480.mp4",
+                        720: "https://cdn/e_720.mp4",
+                        1080: "https://cdn/e_1080.mp4"}
+        seasons = {
+            1: {"name": "Сезон 1", "episodes": {
+                1: {"title": "Серия 1 (Сезон 1)", "id": "s1e1", "qualities": ep(1)},
+                2: {"title": "Серия 2 (Сезон 1)", "id": "s1e2", "qualities": ep(2)},
+            }},
+            2: {"name": "Сезон 2", "episodes": {
+                1: {"title": "Серия 1 (Сезон 2)", "id": "s2e1", "qualities": ep(3)},
+            }},
+        }
+        playlists = {"enc-sync": {"movie": None, "seasons": seasons}}
+        return _FakeFilmixClient(
+            self.SERIES_PAGE, self.SERIES_URL, video_map, playlists)
+
+    def test_movie_resolve_stream_build_prepare(self):
+        provider = providers.FilmixProvider()
+        client = self._movie_client()
+        with mock.patch.object(providers, "make_filmix_client", return_value=client):
+            resolved = provider.resolve({}, {"query": self.MOVIE_URL})
+            self.assertEqual(resolved["kind"], "video")
+            video = resolved["video"]
+            self.assertEqual(video["provider"], "filmix")
+            self.assertEqual(video["title"], "Жил-был пёс")
+            self.assertEqual(video["year"], "1982")
+            self.assertFalse(video["series"])
+            self.assertEqual(video["default_translator"],
+                             "Дубляж, Аматор [1080, Ukr]")
+            self.assertEqual([t["name"] for t in video["translators"]],
+                             ["Дубляж, Аматор [1080, Ukr]", "Оригинал"])
+
+            stream = provider.stream({}, {
+                "url": self.MOVIE_URL,
+                "translator_id": "Дубляж, Аматор [1080, Ukr]"})
+            self.assertEqual([f["name"] for f in stream["formats"]],
+                             ["720p", "480p"])
+            self.assertEqual(stream["subtitles"], [])
+            self.assertEqual(stream["seasons"], [])
+
+            metas = provider.build_tasks({
+                "filmix": {"quality": "480p"},
+            }, {
+                "url": self.MOVIE_URL,
+                "translator_id": "Дубляж, Аматор [1080, Ukr]",
+            })
+            self.assertEqual(len(metas), 1)
+            meta = metas[0]
+            self.assertEqual(meta["provider"], "filmix")
+            self.assertEqual(meta["title"], "Жил-был пёс (1982)")
+            self.assertEqual(meta["quality"], "480p")
+            self.assertEqual(meta["translator_name"],
+                             "Дубляж, Аматор [1080, Ukr]")
+            job = provider.prepare({"filmix": {"quality": "480p"}}, meta)
+            self.assertEqual(job["urls"], ["https://cdn/ukr_480.mp4"])
+            self.assertEqual(job["actual_quality"], "480p")
+            self.assertIn("480p", job["dest_rel"])
+            self.assertTrue(job["dest_rel"].endswith(".mp4"))
+
+            best_job = provider.prepare({}, dict(meta, quality="best"))
+            self.assertEqual(best_job["urls"], ["https://cdn/ukr_720.mp4"])
+            self.assertEqual(best_job["actual_quality"], "720p")
+
+            with self.assertRaises(RuntimeError):
+                provider.build_tasks({}, {
+                    "url": self.MOVIE_URL,
+                    "translator_id": "Оригинал",
+                    "quality": "1080p",
+                })
+        with mock.patch.object(providers, "make_filmix_client", return_value=client):
+            orig = provider.build_tasks({}, {
+                "url": self.MOVIE_URL,
+                "translator_id": "Оригинал",
+            })[0]
+            orig_job = provider.prepare({}, orig)
+            self.assertEqual(orig_job["actual_quality"], "480p")
+
+    def test_series_seasons_and_episode_tasks(self):
+        provider = providers.FilmixProvider()
+        client = self._series_client()
+        with mock.patch.object(providers, "make_filmix_client", return_value=client):
+            video = provider.resolve({}, {"query": self.SERIES_URL})["video"]
+            self.assertTrue(video["series"])
+            self.assertEqual(video["title"], "Эйфория")
+            self.assertEqual(video["year"], "2019")
+            stream = provider.stream({}, {
+                "url": self.SERIES_URL, "translator_id": "Syncmer HBO"})
+            self.assertEqual([f["name"] for f in stream["formats"]],
+                             ["720p", "480p"])
+            self.assertEqual(stream["seasons"], [
+                {"season": 1, "name": "Сезон 1", "episodes": 2},
+                {"season": 2, "name": "Сезон 2", "episodes": 1},
+            ])
+            self.assertEqual(stream["default_season"], 1)
+            self.assertEqual(stream["default_episode"], 1)
+
+            metas = provider.build_tasks({}, {
+                "url": self.SERIES_URL,
+                "translator_id": "Syncmer HBO",
+                "quality": "best",
+                "season": "1",
+                "episodes": "2",
+            })
+            self.assertEqual(len(metas), 1)
+            meta = metas[0]
+            self.assertEqual(meta["name_base"], "Эйфория (2019) - S01E02")
+            self.assertIn("Серия 2 (Сезон 1)", meta["title"])
+            self.assertEqual(meta["series_dir"], "Эйфория (2019)")
+            job = provider.prepare({}, meta)
+            self.assertEqual(job["urls"], ["https://cdn/e_720.mp4"])
+            self.assertEqual(job["actual_quality"], "720p")
+            self.assertTrue(job["dest_rel"].startswith("Эйфория (2019)/"))
+            self.assertEqual(job["file_name"], job["dest_rel"].split("/", 1)[1])
+
+            all_meta = provider.build_tasks({}, {
+                "url": self.SERIES_URL,
+                "translator_id": "Syncmer HBO",
+                "season": "all",
+                "episodes": "all",
+            })
+            self.assertEqual(
+                [m["name_base"] for m in all_meta],
+                ["Эйфория (2019) - S01E01", "Эйфория (2019) - S01E02",
+                 "Эйфория (2019) - S02E01"])
+            with self.assertRaises(RuntimeError):
+                provider.build_tasks({}, {
+                    "url": self.SERIES_URL,
+                    "translator_id": "Syncmer HBO",
+                    "season": "9",
+                    "episodes": "all",
+                })
+
+    def test_search_results_and_single_match(self):
+        provider = providers.FilmixProvider()
+        results = [
+            {"id": 134276, "section": 7, "title": "Эйфория", "year": 2019,
+             "alt_name": "euforiua-2019", "quality": "WEB-DLRip 1080"},
+            {"id": 15488, "section": 0, "title": "Эйфория", "year": 2006,
+             "alt_name": "eyforiya-euphoria-2006", "quality": "DVDRip 480"},
+        ]
+        with mock.patch.object(providers, "filmix_search", return_value=results):
+            out = provider.resolve({}, {"query": "Эйфория"})
+        self.assertEqual(out["kind"], "results")
+        self.assertEqual(out["items"][0]["url"],
+                         "https://filmix.gg/seria/134276-euforiua-2019.html")
+        self.assertEqual(out["items"][1]["url"],
+                         "https://filmix.gg/film/15488-eyforiya-euphoria-2006.html")
+        self.assertIn("серіал", out["items"][0]["info"])
+
+        single = [{"id": 35526, "section": 14, "title": "Жил-был пёс",
+                   "year": 1982, "alt_name": "zhil-byl-pes-eter-1982"}]
+        client = self._movie_client()
+        with mock.patch.object(providers, "filmix_search", return_value=single), \
+                mock.patch.object(providers, "make_filmix_client",
+                                  return_value=client):
+            out = provider.resolve({}, {"query": "Жил-был пёс"})
+        self.assertEqual(out["kind"], "video")
+        self.assertEqual(out["video"]["title"], "Жил-был пёс")
+        with mock.patch.object(providers, "filmix_search", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                provider.resolve({}, {"query": "nope"})
 
 
 class YoutubeProviderTests(unittest.TestCase):

@@ -7,7 +7,7 @@ services:
       - "8080:8080"
     volumes:
       - ./data:/data
-      - ./downloads:/downloads
+      - /volume1/Download/_HD:/downloads
     environment:
       TZ: Europe/Kyiv
     restart: unless-stopped

@@ -39,6 +39,12 @@
 
   const CODEC_LABELS = { av1: "AV1", hevc: "HEVC", vp9: "VP9", h264: "H.264" };
   const DEFAULT_CODEC_ORDER = ["av1", "hevc", "vp9", "h264"];
+  const PROVIDER_LABELS = {
+    hdrezka: "HDrezka",
+    youtube: "YouTube",
+    filmix: "Filmix",
+    direct: "URL",
+  };
 
   function codecLabel(name) {
     return CODEC_LABELS[name] || name;
@@ -236,9 +242,7 @@
 
   function taskRowHtml(task) {
     const st = task.status;
-    const provider = task.provider === "direct"
-      ? "URL"
-      : (task.provider === "youtube" ? "YouTube" : "HDrezka");
+    const provider = PROVIDER_LABELS[task.provider] || task.provider || "HDrezka";
     let metaHtml;
     if (task.provider === "direct") {
       metaHtml = `<div class="meta-line"><span class="muted">Файл:</span> ${esc(task.file_name || task.title || "—")}</div>`;
@@ -419,6 +423,7 @@
     auto: "URL відео/сторінки або назва для пошуку",
     hdrezka: "Назва фільму/серіалу або URL сторінки HDrezka",
     youtube: "Посилання YouTube або назва відео",
+    filmix: "Назва фільму/мультфільму/серіалу або URL Filmix",
     direct: "https://example.com/file.mp4",
   };
 
@@ -667,7 +672,7 @@
         method: "POST",
         body: isYt
           ? { provider: "youtube", url: video.url }
-          : { provider: "hdrezka", url: video.url, translator_id: translatorId },
+          : { provider: video.provider || "hdrezka", url: video.url, translator_id: translatorId },
       });
       if (seq !== state.streamSeq) return;
       state.stream = data;
@@ -701,7 +706,11 @@
     const quality = $("#add-quality").value;
     const formats = (state.stream && state.stream.formats) || [];
     const fmt = formats.find((f) => f.name === quality);
-    if (quality === "best") {
+    if (state.video && state.video.provider === "filmix") {
+      note.textContent = quality === "best"
+        ? "Filmix: best — найвища доступна якість (без Pro до 720p)."
+        : "";
+    } else if (quality === "best") {
       note.textContent = "best — автоматично найвища доступна якість без Premium-позначки.";
     } else if (fmt && fmt.premium) {
       note.textContent = "Ця якість позначена Premium: без підписки CDN віддає тизер. Потрібен вхід у налаштуваннях.";
@@ -727,9 +736,10 @@
       qualityOptions += `<option value="${esc(fmt.name)}">${esc(label)}</option>`;
     }
     qsel.innerHTML = qualityOptions;
+    const providerName = (state.video && state.video.provider) || "hdrezka";
     const desiredQuality = isYt
       ? (((state.settings && state.settings.youtube) || {}).quality || "best")
-      : (((state.settings && state.settings.hdrezka) || {}).quality || "best");
+      : (((state.settings && state.settings[providerName]) || {}).quality || "best");
     const hasDesired = desiredQuality === "best" ||
       formats.some((f) => f.name === desiredQuality);
     qsel.value = hasDesired ? desiredQuality : "best";
@@ -793,7 +803,7 @@
     } else {
       body.translator_id = $("#add-translator").value;
     }
-    if (body.provider === "hdrezka" && video.series) {
+    if (body.provider !== "youtube" && video.series) {
       body.season = $("#add-season").value || "all";
       body.episodes = $("#add-episodes").value.trim() || "all";
     }
@@ -927,6 +937,7 @@
       const gen = state.settings.general || {};
       const hd = state.settings.hdrezka || {};
       const yt = state.settings.youtube || {};
+      const fm = state.settings.filmix || {};
       $("#set-download-dir").value = gen.download_dir || "";
       $("#set-mirror").value = hd.mirror || "https://hdrezka.me";
       $("#set-login").value = hd.login || "";
@@ -935,10 +946,13 @@
       password.placeholder = hd.has_password ? "збережено — залиште порожнім" : "не задано";
       setSelectValue($("#set-hd-quality"), hd.quality || "best");
       setSelectValue($("#set-yt-quality"), yt.quality || "best");
+      $("#set-filmix-mirror").value = fm.mirror || "https://filmix.gg";
+      setSelectValue($("#set-filmix-quality"), fm.quality || "best");
       state.codecOrder = (yt.codec_order && yt.codec_order.length
         ? yt.codec_order.slice() : DEFAULT_CODEC_ORDER.slice());
       renderCodecOrder();
       hideMsg("#mirror-result");
+      hideMsg("#filmix-mirror-result");
       hideMsg("#settings-msg");
       $("#dir-status").className = "msg hidden";
       $("#create-dir").classList.add("hidden");
@@ -990,6 +1004,23 @@
     }
   });
 
+  $("#test-filmix-mirror").addEventListener("click", async () => {
+    const btn = $("#test-filmix-mirror");
+    btn.disabled = true;
+    showMsg("#filmix-mirror-result", "Перевірка...", "");
+    try {
+      const data = await api("/api/settings/test", {
+        method: "POST",
+        body: { provider: "filmix", mirror: $("#set-filmix-mirror").value.trim() },
+      });
+      showMsg("#filmix-mirror-result", data.message || "Дзеркало Filmix доступне", "ok");
+    } catch (e) {
+      showMsg("#filmix-mirror-result", e.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $("#save-settings").addEventListener("click", async () => {
     const btn = $("#save-settings");
     btn.disabled = true;
@@ -1010,6 +1041,10 @@
           youtube: {
             quality: $("#set-yt-quality").value,
             codec_order: state.codecOrder.slice(),
+          },
+          filmix: {
+            mirror: $("#set-filmix-mirror").value.trim(),
+            quality: $("#set-filmix-quality").value,
           },
         },
       });

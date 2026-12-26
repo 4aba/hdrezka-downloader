@@ -220,7 +220,10 @@ def _make_handler(manager):
                         self._send_json({"settings": public})
                         return
                     if path == "/api/settings/test":
-                        result = providers.test_mirror(body.get("mirror"))
+                        if body.get("provider") == "filmix":
+                            result = providers.test_filmix_mirror(body.get("mirror"))
+                        else:
+                            result = providers.test_mirror(body.get("mirror"))
                         self._send_json(result)
                         return
                     if path == "/api/settings/check-dir":

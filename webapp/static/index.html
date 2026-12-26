@@ -13,7 +13,7 @@
       <div class="brand-mark" aria-hidden="true">↓</div>
       <div>
         <h1>HDrezka Downloader</h1>
-        <div class="sub">Черга завантажень · HDrezka, YouTube та прямі URL</div>
+        <div class="sub">Черга завантажень · HDrezka, YouTube, Filmix та прямі URL</div>
       </div>
     </div>
     <button id="btn-settings" class="btn">Налаштування</button>
@@ -27,6 +27,7 @@
         <option value="auto">Авто</option>
         <option value="hdrezka">HDrezka</option>
         <option value="youtube">YouTube</option>
+        <option value="filmix">Filmix</option>
         <option value="direct">Прямий URL</option>
       </select>
       <button id="add-submit" class="btn primary" type="submit">Знайти</button>
@@ -74,6 +75,7 @@
         <select id="unknown-provider">
           <option value="hdrezka">HDrezka</option>
           <option value="youtube">YouTube</option>
+          <option value="filmix">Filmix</option>
           <option value="direct">Прямий URL</option>
         </select>
       </label>
@@ -155,6 +157,7 @@
       <button type="button" class="tab active" data-settings-tab="general" role="tab" aria-selected="true">Загальні</button>
       <button type="button" class="tab" data-settings-tab="hdrezka" role="tab" aria-selected="false">HDrezka</button>
       <button type="button" class="tab" data-settings-tab="youtube" role="tab" aria-selected="false">YouTube</button>
+      <button type="button" class="tab" data-settings-tab="filmix" role="tab" aria-selected="false">Filmix</button>
     </div>
     <div class="modal-body">
       <div class="settings-panel" data-panel="general">
@@ -216,6 +219,24 @@
         <div class="label">Пріоритет кодеків</div>
         <div id="set-codec-order" class="codec-order"></div>
         <p class="hint">Зверху — бажаніший кодек. Якщо відео не має вибраного кодеку, використовується наступний у списку. Вибір кодеку також можна змінити для окремого відео у вікні додавання.</p>
+      </div>
+
+      <div class="settings-panel hidden" data-panel="filmix">
+        <label>Дзеркало
+          <div class="input-row">
+            <input id="set-filmix-mirror" type="url" autocomplete="off" placeholder="https://filmix.gg">
+            <button type="button" id="test-filmix-mirror" class="btn">Тест</button>
+          </div>
+        </label>
+        <div id="filmix-mirror-result" class="msg hidden"></div>
+        <label>Бажана якість
+          <select id="set-filmix-quality">
+            <option value="best">best — найкраща доступна до 720p</option>
+            <option value="720p">720p</option>
+            <option value="480p">480p</option>
+          </select>
+        </label>
+        <p class="hint">Filmix віддає готові MP4, тому кодек не вибирається. Без Pro-акаунта доступні якості до 720p: вищі CDN віддає як тизер, тому вони приховані. Для серіалів можна вибрати сезон і серії у вікні додавання.</p>
       </div>
 
       <div id="settings-msg" class="msg hidden"></div>

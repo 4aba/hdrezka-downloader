@@ -240,7 +240,7 @@ input, select { background: #fff; }
 .settings-section { font-weight: 600; margin-bottom: 10px; }
 .settings-card { max-width: 600px; }
 .tabs {
-  display: flex; gap: 4px; padding: 8px 14px 0;
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 14px 0;
   border-bottom: 1px solid var(--border);
 }
 .tab {
