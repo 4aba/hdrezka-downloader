@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Обгортка yt-dlp: URL YouTube, метадані, пошук і команда завантаження."""
+"""Обгортка yt-dlp: URL YouTube, метадані, пошук, команда завантаження, автооновлення."""
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import urllib.parse
+import urllib.request
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PROGRESS_PREFIX = "YTDLP-PROGRESS|"
@@ -15,10 +19,33 @@ PROGRESS_TEMPLATE = (
     + "%(progress.total_bytes_estimate)s|%(progress.speed)s"
 )
 
+BIN_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+SHA256SUMS_URL = (
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
+)
+UPDATE_INTERVAL = 24 * 3600
+
+CODEC_LABELS = {"av1": "AV1", "hevc": "HEVC", "vp9": "VP9", "h264": "H.264"}
+CODEC_FILTERS = {
+    "av1": "[vcodec^=av01]",
+    "hevc": "[vcodec~='^(hev1|hvc1|hevc)']",
+    "vp9": "[vcodec~='^(vp9|vp09)']",
+    "h264": "[vcodec~='^avc']",
+}
+DEFAULT_CODEC_ORDER = ["av1", "hevc", "vp9", "h264"]
+
 _YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com",
 }
+
+_DATA_DIR = None
+
+
+def configure(data_dir):
+    """Запам'ятовує теку даних, звідки береться оновлений бінарник."""
+    global _DATA_DIR
+    _DATA_DIR = os.path.abspath(data_dir) if data_dir else None
 
 
 def canonical_url(value):
@@ -54,7 +81,14 @@ def is_youtube_url(value):
 
 
 def bin_path():
-    return os.environ.get("YTDLP_BIN") or shutil.which("yt-dlp") or "yt-dlp"
+    env = os.environ.get("YTDLP_BIN")
+    if env:
+        return env
+    if _DATA_DIR:
+        candidate = os.path.join(_DATA_DIR, "bin", "yt-dlp")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("yt-dlp") or "yt-dlp"
 
 
 def runtime_args():
@@ -80,15 +114,68 @@ def format_duration(seconds):
     return "%d:%02d" % (m, s)
 
 
-def format_selector(quality):
+def codec_kind(vcodec):
+    text = str(vcodec or "").strip().lower()
+    if not text or text == "none":
+        return None
+    if text.startswith("av01"):
+        return "av1"
+    if text.startswith(("hev1", "hvc1", "hevc")):
+        return "hevc"
+    if text.startswith(("vp9", "vp09")):
+        return "vp9"
+    if text.startswith("avc"):
+        return "h264"
+    return None
+
+
+def validate_codec(codec):
+    if codec in (None, ""):
+        return None
+    name = str(codec).strip().lower()
+    if name not in CODEC_FILTERS:
+        raise ValueError("Невідомий кодек: %s" % codec)
+    return name
+
+
+def normalize_codec_order(order):
+    if order is None:
+        return list(DEFAULT_CODEC_ORDER)
+    if not isinstance(order, (list, tuple)):
+        raise ValueError("Порядок кодеків має бути списком")
+    result = []
+    for raw in order:
+        name = str(raw or "").strip().lower()
+        if name not in CODEC_FILTERS:
+            raise ValueError("Невідомий кодек: %s" % raw)
+        if name not in result:
+            result.append(name)
+    return result or list(DEFAULT_CODEC_ORDER)
+
+
+def format_selector(quality, codec=None, codec_order=None):
     text = str(quality or "best").strip() or "best"
-    if text == "best":
-        return "bv*+ba/b"
-    match = re.match(r"^(\d{3,4})p$", text)
-    if not match:
-        raise ValueError("Некоректна якість: %s" % text)
-    height = int(match.group(1))
-    return "bv*[height<=%d]+ba/b[height<=%d]" % (height, height)
+    height = None
+    if text != "best":
+        match = re.match(r"^(\d{3,4})p$", text)
+        if not match:
+            raise ValueError("Некоректна якість: %s" % text)
+        height = int(match.group(1))
+    preferred = validate_codec(codec)
+    if preferred is None and codec_order is None:
+        if height is None:
+            return "bv*+ba/b"
+        return "bv*[height<=%d]+ba/b[height<=%d]" % (height, height)
+    order = normalize_codec_order(codec_order)
+    if preferred:
+        order = [preferred] + [c for c in order if c != preferred]
+    hfilter = "" if height is None else "[height<=%d]" % height
+    parts = ["bv*%s%s+ba" % (hfilter, CODEC_FILTERS[c]) for c in order]
+    if height is None:
+        parts.extend(["bv*+ba", "b"])
+    else:
+        parts.extend(["bv*%s+ba" % hfilter, "b%s" % hfilter])
+    return "/".join(parts)
 
 
 def subtitle_args(subs):
@@ -159,10 +246,101 @@ def download_cmd(job, work_dir):
         "--continue",
         "--no-playlist",
         "--merge-output-format", "mp4",
-        "-f", format_selector(job.get("quality") or "best"),
+        "-f", format_selector(
+            job.get("quality") or "best",
+            codec=job.get("codec"),
+            codec_order=job.get("codec_order")),
         "-o", out_template,
         "--progress-template", PROGRESS_TEMPLATE,
         *runtime_args(),
         *subtitle_args(job.get("subs") or []),
         job["source_url"],
     ]
+
+
+# --------------------------------------------------------------------------
+# Автооновлення бінарника yt-dlp у <data>/bin/yt-dlp
+# --------------------------------------------------------------------------
+
+def _urlopen(url, timeout=60):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "hdrezka-downloader"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _expected_sha256():
+    with _urlopen(SHA256SUMS_URL, timeout=30) as resp:
+        text = resp.read().decode("utf-8", "replace")
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1] == "yt-dlp":
+            value = parts[0].strip().lower()
+            if re.match(r"^[0-9a-f]{64}$", value):
+                return value
+    raise RuntimeError("У SHA2-256SUMS немає рядка для yt-dlp")
+
+
+def update_binary(data_dir):
+    """Перевіряє SHA-256 останнього релізу й атомарно оновлює <data>/bin/yt-dlp."""
+    target = os.path.join(os.path.abspath(data_dir), "bin", "yt-dlp")
+    expected = _expected_sha256()
+    if os.path.isfile(target):
+        try:
+            if _sha256_file(target) == expected:
+                return {"updated": False, "path": target, "sha256": expected}
+        except OSError:
+            pass
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = "%s.tmp.%d" % (target, os.getpid())
+    digest = hashlib.sha256()
+    try:
+        with _urlopen(BIN_URL, timeout=120) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                out.write(chunk)
+        actual = digest.hexdigest()
+        if actual != expected:
+            raise RuntimeError(
+                "SHA-256 yt-dlp не збігається (очікував %s, отримав %s)" % (
+                    expected[:12], actual[:12]))
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, target)
+        return {"updated": True, "path": target, "sha256": expected}
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def updater_loop(data_dir, interval=UPDATE_INTERVAL, log=print):
+    while True:
+        try:
+            result = update_binary(data_dir)
+            if result.get("updated"):
+                log("[yt-dlp] бінарник оновлено (%s)" % result["sha256"][:12])
+            else:
+                log("[yt-dlp] бінарник актуальний (%s)" % result["sha256"][:12])
+        except Exception as e:
+            log("[yt-dlp] автооновлення не вдалося: %s" % e)
+        time.sleep(interval)
+
+
+def start_updater(data_dir, interval=UPDATE_INTERVAL):
+    thread = threading.Thread(
+        target=updater_loop, args=(data_dir, interval),
+        name="ytdlp-updater", daemon=True)
+    thread.start()
+    return thread

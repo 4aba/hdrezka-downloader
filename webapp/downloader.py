@@ -220,7 +220,25 @@ def _move_ytdlp_subtitles(work_dir, base_dest):
         os.replace(path, "%s.%s%s" % (base_dest, lang, ext))
 
 
-def download_ytdlp(job, dest_path, progress, pause_event, cancel_event):
+def download_ytdlp(job, dest_path, progress, pause_event, cancel_event,
+                   retries=2):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return _download_ytdlp_once(
+                job, dest_path, progress, pause_event, cancel_event)
+        except (DownloadPaused, DownloadCanceled):
+            raise
+        except RuntimeError as e:
+            last_err = e
+            if attempt + 1 >= retries or "403" not in str(e):
+                raise
+            _sleep_check(1.5, pause_event, cancel_event)
+            progress(0, None, 0.0)
+    raise last_err
+
+
+def _download_ytdlp_once(job, dest_path, progress, pause_event, cancel_event):
     work_dir = dest_path + ".ytdlp"
     os.makedirs(work_dir, exist_ok=True)
     cmd = ytdlp.download_cmd(job, work_dir)

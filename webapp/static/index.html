@@ -20,16 +20,15 @@
   </header>
 
   <section class="add-bar" aria-label="Додати завантаження">
-    <div class="mode-switch" role="tablist" aria-label="Тип джерела">
-      <button type="button" class="mode active" data-mode="hdrezka" role="tab" aria-selected="true">HDrezka</button>
-      <button type="button" class="mode" data-mode="youtube" role="tab" aria-selected="false">YouTube</button>
-      <button type="button" class="mode" data-mode="direct" role="tab" aria-selected="false">Прямий URL</button>
-    </div>
     <form id="add-form" class="add-form">
       <input id="query" type="search" autocomplete="off"
-             placeholder="Назва фільму/серіалу або URL сторінки HDrezka" aria-label="Назва або URL">
-      <input id="direct-filename" type="text" class="hidden" autocomplete="off"
-             placeholder="Назва файлу (необов'язково)" aria-label="Назва файлу">
+             placeholder="URL або назва для пошуку" aria-label="URL або назва">
+      <select id="add-provider" aria-label="Плагін">
+        <option value="auto">Авто</option>
+        <option value="hdrezka">HDrezka</option>
+        <option value="youtube">YouTube</option>
+        <option value="direct">Прямий URL</option>
+      </select>
       <button id="add-submit" class="btn primary" type="submit">Знайти</button>
     </form>
   </section>
@@ -44,7 +43,7 @@
         <button type="button" class="filter" data-filter="done">Завершені <span class="count" id="cnt-done">0</span></button>
         <button type="button" class="filter" data-filter="error">Помилки <span class="count" id="cnt-error">0</span></button>
       </nav>
-      <div class="side-note">Файли зберігаються на сервері. Для готових відео доступні потоковий плеєр і прямий URL.</div>
+      <div class="side-note">Файли зберігаються в обраній теці на сервері. Для готових відео доступні потоковий плеєр і прямий URL.</div>
     </aside>
 
     <main class="content">
@@ -52,16 +51,42 @@
         <h2 id="list-title">Всі завантаження</h2>
         <div id="summary" class="summary"></div>
       </div>
-      <div class="task-head" aria-hidden="true">
+      <div id="task-head" class="task-head" aria-hidden="true">
         <div>Назва</div><div>Деталі</div><div>Прогрес</div><div>Статус</div><div>Дії</div>
       </div>
       <div id="tasks-body" class="task-rows"></div>
-      <div id="empty-state" class="empty hidden">Тут поки нічого немає. Додайте фільм, серіал, відео YouTube або прямий URL вище.</div>
+      <div id="empty-state" class="empty hidden">Тут поки нічого немає. Вставте URL відео або назву для пошуку вище.</div>
     </main>
   </div>
 </div>
 
-<!-- Модальне вікно: додавання з HDrezka -->
+<!-- Модальне вікно: плагін не визначено -->
+<div id="unknown-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="unknown-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="unknown-title">Плагін не визначено</h2>
+      <button type="button" class="icon-btn" data-close="unknown-modal" aria-label="Закрити">×</button>
+    </div>
+    <div class="modal-body">
+      <p id="unknown-text" class="unknown-text"></p>
+      <div id="unknown-probe" class="hint"></div>
+      <label>Обрати плагін вручну
+        <select id="unknown-provider">
+          <option value="hdrezka">HDrezka</option>
+          <option value="youtube">YouTube</option>
+          <option value="direct">Прямий URL</option>
+        </select>
+      </label>
+      <div id="unknown-error" class="msg hidden"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="unknown-continue" class="btn">Продовжити з вибраним</button>
+      <button type="button" id="unknown-as-file" class="btn primary">Завантажити як файл</button>
+    </div>
+  </div>
+</div>
+
+<!-- Модальне вікно: додавання -->
 <div id="add-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="add-title">
   <div class="modal-card">
     <div class="modal-head">
@@ -76,6 +101,9 @@
         </label>
         <label>Якість
           <select id="add-quality"></select>
+        </label>
+        <label id="codec-field" class="hidden">Кодек
+          <select id="add-codec"></select>
         </label>
         <div id="series-fields" class="series-fields hidden">
           <label>Сезон
@@ -118,27 +146,78 @@
 
 <!-- Модальне вікно: налаштування -->
 <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-  <div class="modal-card">
+  <div class="modal-card settings-card">
     <div class="modal-head">
       <h2 id="settings-title">Налаштування</h2>
       <button type="button" class="icon-btn" data-close="settings-modal" aria-label="Закрити">×</button>
     </div>
+    <div class="tabs" role="tablist" aria-label="Розділи налаштувань">
+      <button type="button" class="tab active" data-settings-tab="general" role="tab" aria-selected="true">Загальні</button>
+      <button type="button" class="tab" data-settings-tab="hdrezka" role="tab" aria-selected="false">HDrezka</button>
+      <button type="button" class="tab" data-settings-tab="youtube" role="tab" aria-selected="false">YouTube</button>
+    </div>
     <div class="modal-body">
-      <div class="settings-section">HDrezka</div>
-      <label>Дзеркало
-        <div class="input-row">
-          <input id="set-mirror" type="url" autocomplete="off" placeholder="https://hdrezka.me">
-          <button type="button" id="test-mirror" class="btn">Тест</button>
+      <div class="settings-panel" data-panel="general">
+        <label>Папка завантажень
+          <div class="input-row">
+            <input id="set-download-dir" type="text" autocomplete="off" placeholder="/downloads">
+            <button type="button" id="check-dir" class="btn">Перевірити</button>
+          </div>
+        </label>
+        <div id="dir-status" class="msg hidden"></div>
+        <div class="dir-actions">
+          <button type="button" id="create-dir" class="btn hidden">Створити папку</button>
         </div>
-      </label>
-      <div id="mirror-result" class="msg hidden"></div>
-      <label>Логін / email
-        <input id="set-login" type="text" autocomplete="username">
-      </label>
-      <label>Пароль
-        <input id="set-password" type="password" autocomplete="current-password">
-      </label>
-      <p class="hint">Логін і пароль потрібні для Premium-якостей (1080p Ultra, 4K). Залиште пароль порожнім, щоб не змінювати збережений.</p>
+        <p class="hint">Шлях має бути абсолютним і існувати (або його можна створити кнопкою). У Docker зберігати файли можна лише в змонтованих теках, за замовчуванням /downloads.</p>
+      </div>
+
+      <div class="settings-panel hidden" data-panel="hdrezka">
+        <label>Дзеркало
+          <div class="input-row">
+            <input id="set-mirror" type="url" autocomplete="off" placeholder="https://hdrezka.me">
+            <button type="button" id="test-mirror" class="btn">Тест</button>
+          </div>
+        </label>
+        <div id="mirror-result" class="msg hidden"></div>
+        <label>Логін / email
+          <input id="set-login" type="text" autocomplete="username">
+        </label>
+        <label>Пароль
+          <input id="set-password" type="password" autocomplete="current-password">
+        </label>
+        <label>Бажана якість
+          <select id="set-hd-quality">
+            <option value="best">best — найкраща доступна без Premium</option>
+            <option value="360p">360p</option>
+            <option value="480p">480p</option>
+            <option value="720p">720p</option>
+            <option value="1080p">1080p</option>
+            <option value="1080p Ultra">1080p Ultra (Premium)</option>
+            <option value="2160p">2160p</option>
+            <option value="4K">4K (Premium)</option>
+            <option value="2K">2K (Premium)</option>
+          </select>
+        </label>
+        <p class="hint">Логін і пароль потрібні для Premium-якостей. Порожній пароль під час збереження не змінює збережений. HDrezka віддає готові MP4, тому вибір кодеку для цього плагіна недоступний.</p>
+      </div>
+
+      <div class="settings-panel hidden" data-panel="youtube">
+        <label>Бажана якість
+          <select id="set-yt-quality">
+            <option value="best">best — найкраща доступна</option>
+            <option value="2160p">2160p (4K)</option>
+            <option value="1440p">1440p</option>
+            <option value="1080p">1080p</option>
+            <option value="720p">720p</option>
+            <option value="480p">480p</option>
+            <option value="360p">360p</option>
+          </select>
+        </label>
+        <div class="label">Пріоритет кодеків</div>
+        <div id="set-codec-order" class="codec-order"></div>
+        <p class="hint">Зверху — бажаніший кодек. Якщо відео не має вибраного кодеку, використовується наступний у списку. Вибір кодеку також можна змінити для окремого відео у вікні додавання.</p>
+      </div>
+
       <div id="settings-msg" class="msg hidden"></div>
     </div>
     <div class="modal-foot">

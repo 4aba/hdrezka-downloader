@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Тести веб-версії HDrezka Downloader (stdlib unittest)."""
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -107,6 +109,45 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(store.public()["hdrezka"]["has_password"])
         with self.assertRaises(ValueError):
             store.update({"hdrezka": {"mirror": "javascript:alert(1)"}})
+
+
+    def test_general_download_dir_and_provider_settings(self):
+        store = providers.SettingsStore(self.tmp, env={})
+        public = store.public()
+        self.assertEqual(public["general"]["download_dir"], "")
+        self.assertEqual(public["hdrezka"]["quality"], "best")
+        self.assertEqual(public["youtube"]["quality"], "best")
+        self.assertEqual(public["youtube"]["codec_order"],
+                         ytdlp.DEFAULT_CODEC_ORDER)
+
+        missing = os.path.join(self.tmp, "new-downloads")
+        with self.assertRaises(ValueError):
+            store.update({"general": {"download_dir": missing}})
+        info = providers.check_download_dir(missing)
+        self.assertFalse(info["exists"])
+        self.assertIsNotNone(info["free_bytes"])
+        created = providers.create_download_dir(missing)
+        self.assertTrue(created["exists"])
+        self.assertTrue(created["writable"])
+        self.assertGreaterEqual(created["free_bytes"], 0)
+
+        public = store.update({
+            "general": {"download_dir": missing},
+            "hdrezka": {"quality": "720p"},
+            "youtube": {"quality": "1080p",
+                        "codec_order": ["hevc", "av1", "vp9", "h264"]},
+        })
+        self.assertEqual(public["general"]["download_dir"], missing)
+        self.assertEqual(public["hdrezka"]["quality"], "720p")
+        self.assertEqual(public["youtube"]["quality"], "1080p")
+        self.assertEqual(public["youtube"]["codec_order"][0], "hevc")
+
+        with self.assertRaises(ValueError):
+            store.update({"general": {"download_dir": "relative/path"}})
+        with self.assertRaises(ValueError):
+            store.update({"youtube": {"quality": "bad"}})
+        with self.assertRaises(ValueError):
+            store.update({"youtube": {"codec_order": ["av1", "bogus"]}})
 
 
 class _RangeFileHandler(BaseHTTPRequestHandler):
@@ -282,6 +323,68 @@ class WebAppIntegrationTests(unittest.TestCase):
             app.shutdown()
             app.server_close()
 
+    def test_custom_download_dir_snapshot(self):
+        custom = os.path.join(self.tmp, "custom")
+        os.makedirs(custom)
+        self.settings.update({"general": {"download_dir": custom}})
+        metas = providers.get_provider("direct").build_tasks({}, {
+            "url": self.file_base + "/clip.mp4", "filename": "clip.mp4"})
+        task_id = self.manager.add_tasks(metas)[0]["id"]
+        task = self._wait_done(task_id)
+        self.assertEqual(task["status"], "done", task)
+        expected = os.path.join(custom, "clip.mp4")
+        self.assertTrue(os.path.isfile(expected))
+        self.assertEqual(self.manager.file_path(task_id), expected)
+
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        self.settings.update({"general": {"download_dir": other}})
+        self.assertEqual(self.manager.file_path(task_id), expected)
+
+    def test_auto_resolve_probe_and_dir_api(self):
+        app = server.make_server("127.0.0.1", 0, self.manager, self.settings)
+        thread = threading.Thread(target=app.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:%d" % app.server_address[1]
+
+        def post(path, payload):
+            req = urllib.request.Request(
+                base + path, data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            unknown = post("/api/resolve", {
+                "provider": "auto", "query": "https://example.com/file.mp4"})
+            self.assertEqual(unknown["kind"], "unknown")
+            probe = post("/api/probe", {"url": self.file_base + "/clip.mp4"})
+            self.assertEqual(probe["filename"], "clip.mp4")
+            self.assertEqual(probe["size"], len(_RangeFileHandler.payload))
+            missing = os.path.join(self.tmp, "api-dir")
+            status = post("/api/settings/check-dir", {"path": missing})
+            self.assertFalse(status["exists"])
+            created = post("/api/settings/create-dir", {"path": missing})
+            self.assertTrue(created["exists"])
+            self.assertTrue(created["writable"])
+        finally:
+            app.shutdown()
+            app.server_close()
+
+    def test_detect_provider(self):
+        self.assertEqual(providers.detect_provider(
+            "https://youtu.be/dQw4w9WgXcQ", {}), "youtube")
+        self.assertEqual(providers.detect_provider(
+            "https://hdrezka.me/films/x.html", {}), "hdrezka")
+        self.assertEqual(providers.detect_provider(
+            "https://rezka.ag/films/x.html", {}), "hdrezka")
+        self.assertEqual(providers.detect_provider(
+            "https://mirror.example/x", {"hdrezka": {"mirror": "https://mirror.example"}}),
+            "hdrezka")
+        self.assertIsNone(providers.detect_provider(
+            "https://example.com/file.mp4", {}))
+        self.assertIsNone(providers.detect_provider("just text", {}))
+
 
 class YoutubeProviderTests(unittest.TestCase):
     URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -291,6 +394,8 @@ class YoutubeProviderTests(unittest.TestCase):
         "duration": 125,
         "formats": [
             {"vcodec": "avc1", "height": 1080},
+            {"vcodec": "av01.0.08M.08", "height": 1080},
+            {"vcodec": "hev1.1.6.L93.B0", "height": 2160},
             {"vcodec": "vp9", "height": 2160},
             {"vcodec": "none", "height": None},
             {"vcodec": "avc1", "height": 720},
@@ -335,6 +440,8 @@ class YoutubeProviderTests(unittest.TestCase):
             stream = provider.stream({}, {"url": "https://youtu.be/dQw4w9WgXcQ"})
             self.assertEqual([f["name"] for f in stream["formats"]],
                              ["best", "2160p", "1080p", "720p"])
+            self.assertEqual([c["name"] for c in stream["codecs"]],
+                             ["av1", "hevc", "vp9", "h264"])
             self.assertEqual([s["code"] for s in stream["subtitles"]],
                              ["en", "uk"])
 
@@ -360,6 +467,60 @@ class YoutubeProviderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             provider.resolve({}, {
                 "query": "https://www.youtube.com/playlist?list=PL123"})
+
+    def test_codec_priority_and_explicit_codec(self):
+        self.assertEqual(
+            ytdlp.format_selector("best"),
+            "bv*+ba/b")
+        ordered = ytdlp.format_selector(
+            "1080p", codec_order=["av1", "hevc", "vp9", "h264"])
+        parts = ordered.split("/")
+        self.assertEqual(parts[0], "bv*[height<=1080][vcodec^=av01]+ba")
+        self.assertEqual(parts[1],
+                         "bv*[height<=1080][vcodec~='^(hev1|hvc1|hevc)']+ba")
+        self.assertEqual(parts[2],
+                         "bv*[height<=1080][vcodec~='^(vp9|vp09)']+ba")
+        self.assertEqual(parts[3], "bv*[height<=1080][vcodec~='^avc']+ba")
+        self.assertEqual(parts[-2], "bv*[height<=1080]+ba")
+        self.assertEqual(parts[-1], "b[height<=1080]")
+        explicit = ytdlp.format_selector(
+            "best", codec="h264", codec_order=["av1", "hevc"])
+        self.assertTrue(explicit.startswith("bv*[vcodec~='^avc']+ba/"))
+        with self.assertRaises(ValueError):
+            ytdlp.format_selector("720p", codec="mpeg2")
+        with self.assertRaises(ValueError):
+            ytdlp.normalize_codec_order(["av1", "mpeg2"])
+
+        provider = providers.YoutubeProvider()
+        with mock.patch.object(ytdlp, "get_info", return_value=self.INFO):
+            metas = provider.build_tasks({
+                "youtube": {"quality": "720p",
+                            "codec_order": ["h264", "vp9"]},
+            }, {"url": self.URL})
+            self.assertEqual(metas[0]["quality"], "720p")
+            self.assertIsNone(metas[0]["codec"])
+            self.assertEqual(metas[0]["codec_order"], ["h264", "vp9"])
+            job = provider.prepare({}, metas[0])
+            self.assertEqual(job["codec_order"], ["h264", "vp9"])
+            with mock.patch.object(ytdlp, "bin_path", return_value="yt-dlp"), \
+                    mock.patch.object(ytdlp, "runtime_args", return_value=[]):
+                cmd = ytdlp.download_cmd(job, "/tmp/work")
+            selector = cmd[cmd.index("-f") + 1]
+            self.assertTrue(selector.startswith("bv*[height<=720][vcodec~='^avc']+ba/"))
+
+            explicit_meta = provider.build_tasks(
+                {}, {"url": self.URL, "quality": "1080p", "codec": "av1"})[0]
+            self.assertEqual(explicit_meta["codec"], "av1")
+            explicit_job = provider.prepare({}, explicit_meta)
+            self.assertEqual(explicit_job["codec"], "av1")
+            with mock.patch.object(ytdlp, "bin_path", return_value="yt-dlp"), \
+                    mock.patch.object(ytdlp, "runtime_args", return_value=[]):
+                cmd = ytdlp.download_cmd(explicit_job, "/tmp/work")
+            selector = cmd[cmd.index("-f") + 1]
+            self.assertTrue(selector.startswith(
+                "bv*[height<=1080][vcodec^=av01]+ba/"))
+            with self.assertRaises(ValueError):
+                provider.build_tasks({}, {"url": self.URL, "codec": "mpeg2"})
 
     def test_resolve_search_with_mock(self):
         provider = providers.YoutubeProvider()
@@ -399,6 +560,86 @@ class YoutubeProviderTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--sub-langs") + 1], "uk")
         self.assertIn("--js-runtimes", cmd)
         self.assertEqual(cmd[-1], self.URL)
+
+
+class _FakeResp:
+    def __init__(self, data):
+        self._bio = io.BytesIO(data)
+
+    def read(self, size=-1):
+        return self._bio.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class YtdlpUpdaterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_data_dir = ytdlp._DATA_DIR
+
+    def tearDown(self):
+        ytdlp._DATA_DIR = self.old_data_dir
+        shutil.rmtree(self.tmp)
+
+    def test_update_binary_verifies_and_skips_same(self):
+        payload = b"#!/usr/bin/env python3\nprint('ok')\n"
+        sha = hashlib.sha256(payload).hexdigest()
+        sums = (sha + "  yt-dlp\n").encode("utf-8")
+        calls = []
+
+        def fake_urlopen(url, timeout=60):
+            calls.append(url)
+            if url == ytdlp.SHA256SUMS_URL:
+                return _FakeResp(sums)
+            if url == ytdlp.BIN_URL:
+                return _FakeResp(payload)
+            raise AssertionError(url)
+
+        with mock.patch.object(ytdlp, "_urlopen", side_effect=fake_urlopen):
+            first = ytdlp.update_binary(self.tmp)
+            self.assertTrue(first["updated"])
+            target = os.path.join(self.tmp, "bin", "yt-dlp")
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), payload)
+            self.assertTrue(os.access(target, os.X_OK))
+            self.assertEqual(os.listdir(os.path.dirname(target)), ["yt-dlp"])
+            second = ytdlp.update_binary(self.tmp)
+            self.assertFalse(second["updated"])
+            self.assertEqual(calls.count(ytdlp.BIN_URL), 1)
+            self.assertEqual(calls.count(ytdlp.SHA256SUMS_URL), 2)
+
+    def test_update_binary_rejects_bad_checksum(self):
+        payload = b"bad-binary"
+        sums = ("0" * 64 + "  yt-dlp\n").encode("utf-8")
+
+        def fake_urlopen(url, timeout=60):
+            if url == ytdlp.SHA256SUMS_URL:
+                return _FakeResp(sums)
+            return _FakeResp(payload)
+
+        with mock.patch.object(ytdlp, "_urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(RuntimeError):
+                ytdlp.update_binary(self.tmp)
+        bin_dir = os.path.join(self.tmp, "bin")
+        self.assertFalse(os.path.exists(os.path.join(bin_dir, "yt-dlp")))
+        self.assertEqual(os.listdir(bin_dir), [])
+
+    def test_bin_path_prefers_env_then_data_binary(self):
+        with mock.patch.dict(os.environ, {"PATH": ""}, clear=True):
+            ytdlp.configure(self.tmp)
+            self.assertEqual(ytdlp.bin_path(), "yt-dlp")
+            target = os.path.join(self.tmp, "bin", "yt-dlp")
+            os.makedirs(os.path.dirname(target))
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(target, 0o755)
+            self.assertEqual(ytdlp.bin_path(), target)
+            with mock.patch.dict(os.environ, {"YTDLP_BIN": "/custom/yt-dlp"}):
+                self.assertEqual(ytdlp.bin_path(), "/custom/yt-dlp")
 
 
 class YoutubeDownloadTests(unittest.TestCase):
@@ -453,6 +694,43 @@ class YoutubeDownloadTests(unittest.TestCase):
         self.assertFalse(os.path.exists(dest + ".ytdlp"))
         self.assertIn((500, 1000, 100.0), calls)
         self.assertEqual(calls[-1], (1000, 1000, 0.0))
+
+    def test_download_retries_after_403(self):
+        os.makedirs(self.downloads, exist_ok=True)
+        marker = os.path.join(self.tmp, "failed-once")
+        flaky = os.path.join(self.tmp, "flaky-yt-dlp")
+        with open(flaky, "w", encoding="utf-8") as f:
+            f.write(
+                "#!%s\n"
+                "import os, sys\n"
+                "marker = %r\n"
+                "if not os.path.exists(marker):\n"
+                "    open(marker, 'w').close()\n"
+                "    print('ERROR: unable to download video data: HTTP Error 403: Forbidden', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "args = sys.argv[1:]\n"
+                "tmpl = args[args.index('-o') + 1]\n"
+                "with open(os.path.join(os.path.dirname(tmpl), 'media.mp4'), 'wb') as out:\n"
+                "    out.write(b'y' * 321)\n"
+                % (sys.executable, marker))
+        os.chmod(flaky, 0o755)
+        dest = os.path.join(self.downloads, "Flaky.mp4")
+        job = {
+            "kind": "ytdlp",
+            "source_url": YoutubeProviderTests.URL,
+            "quality": "best",
+            "subs": [],
+            "dest_rel": "Flaky.mp4",
+        }
+        with mock.patch.dict(os.environ, {"YTDLP_BIN": flaky}), \
+                mock.patch.object(downloader, "_sleep_check", return_value=None):
+            path = downloader.run_job(
+                job, dest, lambda *args: None,
+                threading.Event(), threading.Event())
+        self.assertEqual(path, dest)
+        self.assertTrue(os.path.exists(marker))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"y" * 321)
 
     def test_task_manager_youtube_pipeline(self):
         settings = providers.SettingsStore(self.data, env={})

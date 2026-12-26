@@ -1,7 +1,9 @@
 FROM python:3.12-alpine
 
 RUN apk add --no-cache ca-certificates ffmpeg nodejs \
-    && pip install --no-cache-dir "yt-dlp[default]"
+    && wget -q --tries=3 -O /usr/local/bin/yt-dlp \
+       https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
+    && chmod 0755 /usr/local/bin/yt-dlp
 
 WORKDIR /app
 COPY hdrezka.py ./

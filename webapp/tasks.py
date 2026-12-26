@@ -87,10 +87,25 @@ class TaskManager:
             if tid not in self.tasks:
                 return tid
 
+    def _task_dir(self, task):
+        return task.get("download_dir") or self.downloads_dir
+
+    def _configured_download_dir(self):
+        try:
+            settings = self.settings_store.get() if self.settings_store else {}
+        except Exception:
+            settings = {}
+        value = str(((settings.get("general") or {}).get("download_dir"))
+                    or "").strip()
+        if value and os.path.isabs(value):
+            return os.path.abspath(value)
+        return self.downloads_dir
+
     def add_tasks(self, task_metas):
         created = []
         with self.lock:
             now = time.time()
+            base_dir = self._configured_download_dir()
             for meta in task_metas:
                 task = {
                     "id": self._new_id(),
@@ -113,6 +128,8 @@ class TaskManager:
                 task.update(meta)
                 task["id"] = self._new_id()
                 task["status"] = "queued"
+                task["download_dir"] = os.path.abspath(
+                    task.get("download_dir") or base_dir)
                 self.tasks[task["id"]] = task
                 created.append(copy.deepcopy(task))
             self._save_locked()
@@ -170,15 +187,17 @@ class TaskManager:
                 raise KeyError("Задачу не знайдено")
             ctrl = self.controls.get(task_id)
             rel = task.get("dest_rel")
+            base_dir = self._task_dir(task)
             if task.get("status") == "done":
                 rel = None  # готовий файл лишається на диску
             if ctrl:
                 if ctrl.get("delete_rel") is None:
                     ctrl["delete_rel"] = rel
+                    ctrl["delete_dir"] = base_dir
                 ctrl["cancel"].set()
             self._save_locked()
         if rel and not ctrl:
-            self._remove_part(rel)
+            self._remove_part(base_dir, rel)
 
     def file_path(self, task_id):
         with self.lock:
@@ -188,16 +207,17 @@ class TaskManager:
             rel = task.get("dest_rel")
             if not rel:
                 return None
+            base_dir = self._task_dir(task)
         try:
-            path = safe_join(self.downloads_dir, rel)
+            path = safe_join(base_dir, rel)
         except ValueError:
             return None
         return path if os.path.isfile(path) else None
 
-    def _remove_part(self, rel):
+    def _remove_part(self, base_dir, rel):
         try:
-            path = safe_join(self.downloads_dir, rel + ".part")
-            work_dir = safe_join(self.downloads_dir, rel + ".ytdlp")
+            path = safe_join(base_dir, rel + ".part")
+            work_dir = safe_join(base_dir, rel + ".ytdlp")
         except ValueError:
             return
         try:
@@ -207,7 +227,7 @@ class TaskManager:
         if os.path.isdir(work_dir):
             shutil.rmtree(work_dir, ignore_errors=True)
 
-    def _claim_rel_locked(self, desired):
+    def _claim_rel_locked(self, desired, base_dir):
         candidate = str(desired or "").replace("\\", "/").lstrip("/")
         parts = [p for p in candidate.split("/") if p not in ("", ".")]
         if not parts or any(p == ".." for p in parts):
@@ -220,7 +240,7 @@ class TaskManager:
         while True:
             rel = candidate if n == 1 else posixpath.join(
                 folder, "%s (%d)%s" % (root, n, ext))
-            abs_path = safe_join(self.downloads_dir, rel)
+            abs_path = safe_join(base_dir, rel)
             if (rel not in taken and not os.path.exists(abs_path)
                     and not os.path.exists(abs_path + ".part")):
                 return rel
@@ -251,6 +271,7 @@ class TaskManager:
             except queue.Empty:
                 continue
             ctrl = None
+            base_dir = self.downloads_dir
             with self.lock:
                 task = self.tasks.get(task_id)
                 if not task or task.get("status") != "queued":
@@ -260,8 +281,9 @@ class TaskManager:
                 task["error"] = None
                 task["speed"] = 0
                 task["eta"] = None
+                base_dir = self._task_dir(task)
                 ctrl = {"pause": threading.Event(), "cancel": threading.Event(),
-                        "delete_rel": None}
+                        "delete_rel": None, "delete_dir": base_dir}
                 self.controls[task_id] = ctrl
                 self._save_locked()
             try:
@@ -276,7 +298,8 @@ class TaskManager:
                         raise downloader.DownloadPaused()
                     dest_rel = current.get("dest_rel")
                     if not dest_rel:
-                        dest_rel = self._claim_rel_locked(job["dest_rel"])
+                        dest_rel = self._claim_rel_locked(
+                            job["dest_rel"], base_dir)
                     current["dest_rel"] = dest_rel
                     current["file_name"] = posixpath.basename(dest_rel)
                     if job.get("actual_quality"):
@@ -284,7 +307,7 @@ class TaskManager:
                     if job.get("title"):
                         current["title"] = job["title"]
                     self._save_locked()
-                dest_path = safe_join(self.downloads_dir, dest_rel)
+                dest_path = safe_join(base_dir, dest_rel)
                 parent = os.path.dirname(dest_path)
                 if parent:
                     os.makedirs(parent, exist_ok=True)
@@ -296,7 +319,7 @@ class TaskManager:
                 if (actual_path
                         and os.path.abspath(actual_path) != os.path.abspath(dest_path)):
                     dest_path = actual_path
-                    rel = os.path.relpath(dest_path, self.downloads_dir).replace(
+                    rel = os.path.relpath(dest_path, base_dir).replace(
                         os.sep, "/")
                     with self.lock:
                         current = self.tasks.get(task_id)
@@ -353,7 +376,8 @@ class TaskManager:
                 with self.lock:
                     self.controls.pop(task_id, None)
                 if ctrl and ctrl.get("cancel").is_set() and ctrl.get("delete_rel"):
-                    self._remove_part(ctrl["delete_rel"])
+                    self._remove_part(
+                        ctrl.get("delete_dir") or base_dir, ctrl["delete_rel"])
 
     def stop(self):
         self.stop_event.set()

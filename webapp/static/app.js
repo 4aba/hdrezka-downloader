@@ -9,13 +9,15 @@
     tasks: [],
     lastTasksJson: "",
     filter: "all",
-    mode: "hdrezka",
     video: null,
     stream: null,
     streamSeq: 0,
     results: [],
     resultsProvider: "hdrezka",
     settings: null,
+    codecOrder: ["av1", "hevc", "vp9", "h264"],
+    unknownValue: "",
+    unknownProbe: null,
     toastTimer: null,
   };
 
@@ -34,6 +36,13 @@
     done: "Завершені",
     error: "Помилки",
   };
+
+  const CODEC_LABELS = { av1: "AV1", hevc: "HEVC", vp9: "VP9", h264: "H.264" };
+  const DEFAULT_CODEC_ORDER = ["av1", "hevc", "vp9", "h264"];
+
+  function codecLabel(name) {
+    return CODEC_LABELS[name] || name;
+  }
 
   function esc(value) {
     return String(value === null || value === undefined ? "" : value)
@@ -103,6 +112,15 @@
       throw new Error((data && (data.error || data.message)) || ("Помилка HTTP " + res.status));
     }
     return data || {};
+  }
+
+  async function loadSettings() {
+    try {
+      const data = await api("/api/settings");
+      state.settings = data.settings || {};
+    } catch (e) {
+      /* налаштування підтягнуться пізніше у вікні налаштувань */
+    }
   }
 
   // ---- Модальні вікна ----
@@ -225,8 +243,10 @@
     if (task.provider === "direct") {
       metaHtml = `<div class="meta-line"><span class="muted">Файл:</span> ${esc(task.file_name || task.title || "—")}</div>`;
     } else if (task.provider === "youtube") {
+      const q = task.actual_quality || task.quality || "best";
+      const codec = task.codec ? " · кодек " + codecLabel(task.codec) : "";
       metaHtml = `<div class="meta-line"><span class="muted">Канал:</span> ${esc(task.channel || "—")}</div>
-                  <div class="meta-line"><span class="muted">Якість:</span> ${esc(task.actual_quality || task.quality || "best")}</div>`;
+                  <div class="meta-line"><span class="muted">Якість:</span> ${esc(q)}${esc(codec)}</div>`;
     } else {
       let quality;
       if (task.actual_quality) {
@@ -287,7 +307,7 @@
     const empty = $("#empty-state");
     empty.classList.toggle("hidden", visible.length > 0);
     if (!visible.length) {
-      if (state.filter === "all") empty.textContent = "Тут поки нічого немає. Додайте фільм, серіал, відео YouTube або прямий URL вище.";
+      if (state.filter === "all") empty.textContent = "Тут поки нічого немає. Вставте URL відео або назву для пошуку вище.";
       else empty.textContent = "У цій категорії завантажень немає.";
     }
   }
@@ -393,84 +413,143 @@
     if (attempt && attempt.catch) attempt.catch(() => { /* користувач натисне play */ });
   }
 
-  // ---- Додавання ----
+  // ---- Додавання: авто-визначення плагіна ----
 
-  function setMode(mode) {
-    state.mode = mode;
-    $$(".mode").forEach((b) => {
-      const active = b.getAttribute("data-mode") === mode;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", active ? "true" : "false");
-    });
-    const direct = mode === "direct";
-    $("#direct-filename").classList.toggle("hidden", !direct);
-    if (direct) {
-      $("#query").placeholder = "https://example.com/file.mp4";
-    } else if (mode === "youtube") {
-      $("#query").placeholder = "Посилання YouTube або назва відео";
-    } else {
-      $("#query").placeholder = "Назва фільму/серіалу або URL сторінки HDrezka";
-    }
-    $("#query").type = direct ? "url" : "search";
-    $("#add-submit").textContent = direct ? "Додати" : "Знайти";
+  const PROVIDER_PLACEHOLDERS = {
+    auto: "URL відео/сторінки або назва для пошуку",
+    hdrezka: "Назва фільму/серіалу або URL сторінки HDrezka",
+    youtube: "Посилання YouTube або назва відео",
+    direct: "https://example.com/file.mp4",
+  };
+
+  $("#add-provider").addEventListener("change", () => {
+    const provider = $("#add-provider").value;
+    $("#query").placeholder = PROVIDER_PLACEHOLDERS[provider] || PROVIDER_PLACEHOLDERS.auto;
+  });
+
+  async function addDirect(value, filename) {
+    const body = { provider: "direct", url: value };
+    if (filename) body.filename = filename;
+    await api("/api/tasks", { method: "POST", body });
+    toast("Додано в чергу");
+    state.lastTasksJson = "";
+    await refreshTasks();
   }
 
-  $$(".mode").forEach((btn) => {
-    btn.addEventListener("click", () => setMode(btn.getAttribute("data-mode")));
-  });
+  async function runLookup(provider, value, extras) {
+    if (provider === "direct") {
+      await addDirect(value, extras && extras.filename);
+      return;
+    }
+    const data = await api("/api/resolve", {
+      method: "POST",
+      body: { provider: provider, query: value },
+    });
+    if (data.kind === "unknown") {
+      await showUnknown(value);
+      return;
+    }
+    const realProvider = data.provider || provider;
+    if (data.kind === "results") {
+      state.resultsProvider = realProvider;
+      renderResults(data.items || []);
+      openModal("results-modal");
+    } else if (data.kind === "video") {
+      openAddModal(data.video);
+    } else {
+      toast("Немає даних для додавання");
+    }
+  }
 
   $("#add-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const queryEl = $("#query");
     const value = queryEl.value.trim();
+    const provider = $("#add-provider").value;
     if (!value) {
-      toast("Введіть назву або URL");
+      toast("Введіть URL або назву");
       return;
     }
     const submit = $("#add-submit");
     submit.disabled = true;
-    if (state.mode === "direct") {
-      try {
-        await api("/api/tasks", {
-          method: "POST",
-          body: {
-            provider: "direct",
-            url: value,
-            filename: $("#direct-filename").value.trim(),
-          },
-        });
-        queryEl.value = "";
-        $("#direct-filename").value = "";
-        toast("Додано в чергу");
-        state.lastTasksJson = "";
-        await refreshTasks();
-      } catch (e) {
-        toast(e.message);
-      } finally {
-        submit.disabled = false;
-      }
-      return;
-    }
     submit.textContent = "Пошук...";
     try {
-      const data = await api("/api/resolve", {
-        method: "POST",
-        body: { provider: state.mode, query: value },
-      });
-      if (data.kind === "results") {
-        state.resultsProvider = state.mode;
-        renderResults(data.items || []);
-        openModal("results-modal");
-      } else if (data.kind === "video") {
-        openAddModal(data.video);
-      } else {
-        toast("Немає даних для додавання");
-      }
+      await runLookup(provider, value);
     } catch (e) {
       toast(e.message);
     } finally {
       submit.disabled = false;
-      submit.textContent = state.mode === "direct" ? "Додати" : "Знайти";
+      submit.textContent = "Знайти";
+    }
+  });
+
+  // ---- Плагін не визначено ----
+
+  async function showUnknown(value) {
+    state.unknownValue = value;
+    state.unknownProbe = null;
+    const isUrl = /^https?:\/\//i.test(value);
+    $("#unknown-text").textContent = isUrl
+      ? "Не вдалося визначити плагін за адресою: " + value
+      : "Введене значення не схоже на URL: " + value;
+    $("#unknown-probe").textContent = isUrl
+      ? "Пробуємо визначити назву та розмір файлу..."
+      : "Оберіть плагін вручну (наприклад, HDrezka — для пошуку за назвою).";
+    const fileBtn = $("#unknown-as-file");
+    fileBtn.disabled = !isUrl;
+    $("#unknown-provider").value = isUrl ? "direct" : "hdrezka";
+    const errEl = $("#unknown-error");
+    errEl.classList.add("hidden");
+    errEl.textContent = "";
+    openModal("unknown-modal");
+    if (!isUrl) return;
+    try {
+      const info = await api("/api/probe", { method: "POST", body: { url: value } });
+      state.unknownProbe = info;
+      const sizeText = info.size !== null && info.size !== undefined
+        ? humanSize(info.size)
+        : "розмір не визначено";
+      $("#unknown-probe").textContent =
+        "Файл: " + (info.filename || "—") + " · Розмір: " + sizeText;
+    } catch (e) {
+      $("#unknown-probe").textContent = "Не вдалося визначити розмір: " + e.message;
+    }
+  }
+
+  $("#unknown-as-file").addEventListener("click", async () => {
+    const btn = $("#unknown-as-file");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const filename = state.unknownProbe ? state.unknownProbe.filename : "";
+      await addDirect(state.unknownValue, filename);
+      closeModal("unknown-modal");
+      $("#query").value = "";
+    } catch (e) {
+      const errEl = $("#unknown-error");
+      errEl.textContent = e.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("#unknown-continue").addEventListener("click", async () => {
+    const provider = $("#unknown-provider").value;
+    const value = state.unknownValue;
+    const filename = provider === "direct" && state.unknownProbe
+      ? state.unknownProbe.filename : "";
+    closeModal("unknown-modal");
+    const submit = $("#add-submit");
+    submit.disabled = true;
+    submit.textContent = "Пошук...";
+    try {
+      await runLookup(provider, value, { filename: filename });
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      submit.disabled = false;
+      submit.textContent = "Знайти";
     }
   });
 
@@ -512,7 +591,7 @@
     }
   });
 
-  // ---- Вікно додавання HDrezka ----
+  // ---- Вікно додавання ----
 
   function setAddError(message) {
     const el = $("#add-error");
@@ -545,8 +624,10 @@
     }
     const tsel = $("#add-translator");
     $("#translator-field").classList.toggle("hidden", isYt);
+    $("#codec-field").classList.toggle("hidden", !isYt);
     if (isYt) {
       tsel.innerHTML = "";
+      $("#add-codec").innerHTML = '<option value="">Авто</option>';
     } else {
       tsel.innerHTML = (video.translators || []).map((tr) => {
         const marks = [];
@@ -599,10 +680,22 @@
     }
   }
 
+  function configuredCodecOrder() {
+    const yt = (state.settings && state.settings.youtube) || {};
+    return (yt.codec_order && yt.codec_order.length) ? yt.codec_order : DEFAULT_CODEC_ORDER;
+  }
+
   function updateQualityNote() {
     const note = $("#add-quality-note");
     if (state.video && state.video.provider === "youtube") {
-      note.textContent = "YouTube: yt-dlp + ffmpeg; окремі відео- й аудіодоріжки об'єднуються у MP4, субтитри — у VTT.";
+      const quality = $("#add-quality").value;
+      const codec = $("#add-codec").value;
+      const orderText = configuredCodecOrder().map(codecLabel).join(" → ");
+      const codecText = codec
+        ? codecLabel(codec)
+        : "за пріоритетом (" + orderText + ")";
+      note.textContent = "YouTube: " + quality + ", кодек " + codecText +
+        "; yt-dlp + ffmpeg об'єднують доріжки у MP4, субтитри — у VTT.";
       return;
     }
     const quality = $("#add-quality").value;
@@ -622,6 +715,7 @@
   function renderStreamOptions() {
     const stream = state.stream || {};
     const formats = stream.formats || [];
+    const isYt = state.video && state.video.provider === "youtube";
     const qsel = $("#add-quality");
     let qualityOptions = '<option value="best">best — найкраща доступна</option>';
     for (const fmt of formats) {
@@ -633,7 +727,23 @@
       qualityOptions += `<option value="${esc(fmt.name)}">${esc(label)}</option>`;
     }
     qsel.innerHTML = qualityOptions;
-    qsel.value = "best";
+    const desiredQuality = isYt
+      ? (((state.settings && state.settings.youtube) || {}).quality || "best")
+      : (((state.settings && state.settings.hdrezka) || {}).quality || "best");
+    const hasDesired = desiredQuality === "best" ||
+      formats.some((f) => f.name === desiredQuality);
+    qsel.value = hasDesired ? desiredQuality : "best";
+
+    if (isYt) {
+      const codecs = stream.codecs || [];
+      const orderText = configuredCodecOrder().map(codecLabel).join(" → ");
+      let codecOptions = `<option value="">Авто — за пріоритетом (${esc(orderText)})</option>`;
+      for (const c of codecs) {
+        codecOptions += `<option value="${esc(c.name)}">${esc(c.label || codecLabel(c.name))}</option>`;
+      }
+      $("#add-codec").innerHTML = codecOptions;
+      $("#add-codec").value = "";
+    }
 
     const subs = stream.subtitles || [];
     $("#add-subs").innerHTML = subs.length
@@ -664,6 +774,7 @@
     loadStream();
   });
   $("#add-quality").addEventListener("change", updateQualityNote);
+  $("#add-codec").addEventListener("change", updateQualityNote);
 
   $("#add-confirm").addEventListener("click", async () => {
     const video = state.video;
@@ -677,7 +788,11 @@
       quality: $("#add-quality").value || "best",
       subs: $$("#add-subs input:checked").map((c) => c.value),
     };
-    if (body.provider !== "youtube") body.translator_id = $("#add-translator").value;
+    if (body.provider === "youtube") {
+      body.codec = $("#add-codec").value || null;
+    } else {
+      body.translator_id = $("#add-translator").value;
+    }
     if (body.provider === "hdrezka" && video.series) {
       body.season = $("#add-season").value || "all";
       body.episodes = $("#add-episodes").value.trim() || "all";
@@ -709,25 +824,154 @@
     el.className = "msg hidden";
   }
 
+  function switchSettingsTab(name) {
+    $$("#settings-modal [data-settings-tab]").forEach((btn) => {
+      const active = btn.getAttribute("data-settings-tab") === name;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $$("#settings-modal [data-panel]").forEach((panel) => {
+      panel.classList.toggle("hidden", panel.getAttribute("data-panel") !== name);
+    });
+  }
+
+  $("#settings-modal").addEventListener("click", (ev) => {
+    const tab = ev.target.closest("[data-settings-tab]");
+    if (tab) switchSettingsTab(tab.getAttribute("data-settings-tab"));
+  });
+
+  function setSelectValue(select, value) {
+    const wanted = value || select.options[0].value;
+    if (!Array.from(select.options).some((o) => o.value === wanted)) {
+      const opt = document.createElement("option");
+      opt.value = wanted;
+      opt.textContent = wanted;
+      select.appendChild(opt);
+    }
+    select.value = wanted;
+  }
+
+  function renderCodecOrder() {
+    const box = $("#set-codec-order");
+    box.innerHTML = state.codecOrder.map((name, i) => {
+      const up = `<button type="button" class="btn codec-move" data-codec-move="${i}" data-codec-dir="-1" aria-label="Підняти ${esc(codecLabel(name))}"${i === 0 ? " disabled" : ""}>↑</button>`;
+      const down = `<button type="button" class="btn codec-move" data-codec-move="${i}" data-codec-dir="1" aria-label="Опустити ${esc(codecLabel(name))}"${i === state.codecOrder.length - 1 ? " disabled" : ""}>↓</button>`;
+      return `<div class="codec-row">
+        <span class="codec-num">${i + 1}</span>
+        <span class="codec-name">${esc(codecLabel(name))}</span>
+        ${up}${down}
+      </div>`;
+    }).join("");
+  }
+
+  $("#set-codec-order").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-codec-move]");
+    if (!btn || btn.disabled) return;
+    const idx = Number(btn.getAttribute("data-codec-move"));
+    const dir = Number(btn.getAttribute("data-codec-dir"));
+    const target = idx + dir;
+    if (target < 0 || target >= state.codecOrder.length) return;
+    const item = state.codecOrder[idx];
+    state.codecOrder[idx] = state.codecOrder[target];
+    state.codecOrder[target] = item;
+    renderCodecOrder();
+  });
+
+  function showDirStatus(text, kind) {
+    const el = $("#dir-status");
+    el.textContent = text;
+    el.className = "msg" + (kind ? " " + kind : "");
+  }
+
+  async function checkDir() {
+    const path = $("#set-download-dir").value.trim();
+    const createBtn = $("#create-dir");
+    createBtn.classList.add("hidden");
+    if (!path) {
+      showDirStatus("Вкажіть шлях до папки.", "error");
+      return null;
+    }
+    try {
+      const info = await api("/api/settings/check-dir", {
+        method: "POST",
+        body: { path: path },
+      });
+      const hasDisk = info.free_bytes !== null && info.free_bytes !== undefined;
+      const free = hasDisk ? humanSize(info.free_bytes) : "?";
+      const total = hasDisk && info.total_bytes !== null && info.total_bytes !== undefined
+        ? humanSize(info.total_bytes) : "?";
+      if (info.exists) {
+        if (!info.writable) {
+          showDirStatus("Папка існує, але недоступна для запису: " + info.path +
+            ". Вільно: " + free + " із " + total + ".", "error");
+        } else {
+          showDirStatus("Папка існує: " + info.path +
+            ". Вільно на диску: " + free + " із " + total + ".", "ok");
+        }
+      } else {
+        showDirStatus("Папка не існує: " + info.path +
+          (hasDisk ? ". Вільно на диску: " + free + "." : "."), "error");
+        createBtn.classList.remove("hidden");
+      }
+      return info;
+    } catch (e) {
+      showDirStatus(e.message, "error");
+      return null;
+    }
+  }
+
   async function openSettings() {
     try {
       const data = await api("/api/settings");
       state.settings = data.settings || {};
+      const gen = state.settings.general || {};
       const hd = state.settings.hdrezka || {};
+      const yt = state.settings.youtube || {};
+      $("#set-download-dir").value = gen.download_dir || "";
       $("#set-mirror").value = hd.mirror || "https://hdrezka.me";
       $("#set-login").value = hd.login || "";
       const password = $("#set-password");
       password.value = "";
       password.placeholder = hd.has_password ? "збережено — залиште порожнім" : "не задано";
+      setSelectValue($("#set-hd-quality"), hd.quality || "best");
+      setSelectValue($("#set-yt-quality"), yt.quality || "best");
+      state.codecOrder = (yt.codec_order && yt.codec_order.length
+        ? yt.codec_order.slice() : DEFAULT_CODEC_ORDER.slice());
+      renderCodecOrder();
       hideMsg("#mirror-result");
       hideMsg("#settings-msg");
+      $("#dir-status").className = "msg hidden";
+      $("#create-dir").classList.add("hidden");
+      switchSettingsTab("general");
       openModal("settings-modal");
+      checkDir();
     } catch (e) {
       toast(e.message);
     }
   }
 
   $("#btn-settings").addEventListener("click", openSettings);
+
+  $("#check-dir").addEventListener("click", () => {
+    checkDir();
+  });
+
+  $("#create-dir").addEventListener("click", async () => {
+    const btn = $("#create-dir");
+    btn.disabled = true;
+    try {
+      await api("/api/settings/create-dir", {
+        method: "POST",
+        body: { path: $("#set-download-dir").value.trim() },
+      });
+      toast("Папку створено");
+      await checkDir();
+    } catch (e) {
+      showDirStatus(e.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $("#test-mirror").addEventListener("click", async () => {
     const btn = $("#test-mirror");
@@ -754,10 +998,18 @@
       const data = await api("/api/settings", {
         method: "POST",
         body: {
+          general: {
+            download_dir: $("#set-download-dir").value.trim(),
+          },
           hdrezka: {
             mirror: $("#set-mirror").value.trim(),
             login: $("#set-login").value.trim(),
             password: $("#set-password").value,
+            quality: $("#set-hd-quality").value,
+          },
+          youtube: {
+            quality: $("#set-yt-quality").value,
+            codec_order: state.codecOrder.slice(),
           },
         },
       });
@@ -767,6 +1019,7 @@
       $("#set-password").placeholder = hd.has_password ? "збережено — залиште порожнім" : "не задано";
       showMsg("#settings-msg", "Збережено", "ok");
       toast("Налаштування збережено");
+      await checkDir();
     } catch (e) {
       showMsg("#settings-msg", e.message, "error");
     } finally {
@@ -776,7 +1029,7 @@
 
   // ---- Старт ----
 
-  setMode("hdrezka");
+  loadSettings();
   refreshTasks();
   setInterval(refreshTasks, 1000);
 })();

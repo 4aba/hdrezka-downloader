@@ -64,7 +64,7 @@ a { color: var(--accent); }
   transition: background .15s, border-color .15s;
 }
 .btn:hover { background: var(--soft); }
-.btn:focus-visible, .mode:focus-visible, .filter:focus-visible,
+.btn:focus-visible, .tab:focus-visible, .filter:focus-visible,
 input:focus-visible, select:focus-visible, .icon-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -93,23 +93,16 @@ input:focus-visible, select:focus-visible, .icon-btn:focus-visible {
   padding: 12px;
   margin-bottom: 14px;
 }
-.mode-switch {
-  display: inline-flex; background: var(--soft);
-  border-radius: 8px; padding: 3px;
-}
-.mode {
-  border: 0; background: transparent; padding: 6px 12px;
-  border-radius: 6px; cursor: pointer; color: var(--muted);
-  white-space: nowrap;
-}
-.mode.active { background: var(--panel); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
 .add-form { flex: 1 1 320px; display: flex; gap: 8px; min-width: 0; }
-.add-form input {
-  flex: 1 1 180px; min-width: 0;
+.add-form input, .add-form select {
   min-height: 36px; padding: 6px 10px;
   border: 1px solid var(--border); border-radius: 8px;
   background: #fff;
 }
+.add-form input {
+  flex: 1 1 180px; min-width: 0;
+}
+.add-form select { flex: 0 0 auto; }
 input, select { background: #fff; }
 .add-form input:focus, select:focus, .modal input:focus { border-color: var(--accent); }
 
@@ -245,6 +238,30 @@ input, select { background: #fff; }
 .msg.error { background: var(--warn-bg); color: var(--warn); }
 .msg.ok { background: #e8effc; color: #1d3f91; }
 .settings-section { font-weight: 600; margin-bottom: 10px; }
+.settings-card { max-width: 600px; }
+.tabs {
+  display: flex; gap: 4px; padding: 8px 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+.tab {
+  border: 0; background: transparent; color: var(--muted);
+  padding: 8px 12px; cursor: pointer; border-radius: 8px 8px 0 0;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.tab:hover { background: var(--soft); }
+.tab.active { color: var(--accent); font-weight: 600; border-bottom-color: var(--accent); }
+.settings-panel { padding-top: 2px; }
+.dir-actions { margin-top: 8px; }
+.codec-order { display: flex; flex-direction: column; gap: 6px; margin-bottom: 4px; }
+.codec-row {
+  display: flex; align-items: center; gap: 8px;
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 8px; background: #fff;
+}
+.codec-row .codec-num { color: var(--muted); font-size: 12px; min-width: 18px; }
+.codec-row .codec-name { flex: 1; font-weight: 600; }
+.codec-row .codec-move { min-height: 28px; padding: 2px 8px; font-size: 12px; }
+.unknown-text { margin: 0 0 6px; overflow-wrap: anywhere; }
 .results-list { display: flex; flex-direction: column; gap: 6px; }
 .result-item {
   text-align: left; width: 100%; border: 1px solid var(--border);
@@ -296,8 +313,7 @@ input, select { background: #fff; }
   .add-form { flex-wrap: wrap; }
   .add-form input { flex-basis: 100%; }
   .add-form .btn { width: 100%; }
-  .mode-switch { width: 100%; }
-  .mode { flex: 1; }
+  .add-form select { width: 100%; }
   .form-grid, .series-fields { grid-template-columns: 1fr; }
   .modal { padding: 8px; align-items: flex-end; }
   .modal-card { max-height: calc(100vh - 16px); border-radius: 14px; }

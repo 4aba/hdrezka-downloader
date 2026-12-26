@@ -5,6 +5,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import threading
 import time
 import urllib.error
@@ -15,7 +16,15 @@ import hdrezka as hz
 from . import ytdlp
 
 DEFAULT_SETTINGS = {
-    "hdrezka": {"mirror": hz.DEFAULT_MIRROR, "login": "", "password": ""},
+    "general": {"download_dir": ""},
+    "hdrezka": {
+        "mirror": hz.DEFAULT_MIRROR, "login": "", "password": "",
+        "quality": "best",
+    },
+    "youtube": {
+        "quality": "best",
+        "codec_order": list(ytdlp.DEFAULT_CODEC_ORDER),
+    },
 }
 
 
@@ -27,14 +36,104 @@ def normalize_mirror(mirror):
     return value
 
 
+def normalize_hdrezka_quality(value):
+    text = str(value or "best").strip() or "best"
+    if len(text) > 40 or any(ord(ch) < 32 for ch in text):
+        raise ValueError("Некоректна бажана якість HDrezka")
+    return text
+
+
+def normalize_youtube_quality(value):
+    text = str(value or "best").strip() or "best"
+    ytdlp.format_selector(text)
+    return text
+
+
+def _dir_path(path):
+    text = str(path or "").strip()
+    if not text:
+        raise ValueError("Вкажіть теку завантажень")
+    if not os.path.isabs(text):
+        raise ValueError("Шлях до теки завантажень має бути абсолютним")
+    return os.path.abspath(text)
+
+
+def check_download_dir(path):
+    value = _dir_path(path)
+    exists = os.path.isdir(value)
+    info = {
+        "path": value,
+        "exists": exists,
+        "writable": False,
+        "free_bytes": None,
+        "total_bytes": None,
+        "parent_exists": os.path.isdir(os.path.dirname(value)),
+    }
+    probe = value
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if probe and os.path.isdir(probe):
+        try:
+            usage = shutil.disk_usage(probe)
+            info["free_bytes"] = usage.free
+            info["total_bytes"] = usage.total
+        except OSError:
+            pass
+    if exists:
+        info["writable"] = os.access(value, os.W_OK)
+    return info
+
+
+def create_download_dir(path):
+    value = _dir_path(path)
+    try:
+        os.makedirs(value, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError("Не вдалося створити папку %s: %s" % (
+            value, e.strerror or e))
+    info = check_download_dir(value)
+    if not info["exists"] or not info["writable"]:
+        raise RuntimeError("Папка недоступна для запису: %s" % value)
+    return info
+
+
+_HDREZKA_HOST_RE = re.compile(r"(^|\.)(hdrezka|rezka)\.", re.I)
+
+
+def detect_provider(value, settings=None):
+    """Визначає провайдера за URL/доменом; None — якщо не вдалося."""
+    text = str(value or "").strip()
+    if ytdlp.is_youtube_url(text):
+        return "youtube"
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    host = (parsed.hostname or "").lower()
+    mirror = ((settings or {}).get("hdrezka") or {}).get("mirror")
+    mirror_host = (
+        urllib.parse.urlsplit(mirror or hz.DEFAULT_MIRROR).hostname or ""
+    ).lower()
+    if host == mirror_host or _HDREZKA_HOST_RE.search(host):
+        return "hdrezka"
+    return None
+
+
 class SettingsStore:
     """JSON-налаштування в data_dir; простір імен на провайдера."""
 
-    def __init__(self, data_dir, env=None):
+    def __init__(self, data_dir, env=None, default_download_dir=None):
         os.makedirs(data_dir, exist_ok=True)
         self.path = os.path.join(data_dir, "settings.json")
         self.lock = threading.Lock()
         env = os.environ if env is None else env
+        if default_download_dir is None:
+            default_download_dir = env.get("DOWNLOADS_DIR") or ""
+        default_download_dir = str(default_download_dir or "").strip()
+        self.default_download_dir = (
+            os.path.abspath(default_download_dir) if default_download_dir else "")
         self.settings = copy.deepcopy(DEFAULT_SETTINGS)
         loaded = False
         if os.path.exists(self.path):
@@ -57,6 +156,8 @@ class SettingsStore:
                 hd["mirror"] = hz.DEFAULT_MIRROR
             hd["login"] = str(env.get("HDREZKA_LOGIN") or "").strip()
             hd["password"] = str(env.get("HDREZKA_PASSWORD") or "")
+            if self.default_download_dir:
+                self.settings["general"]["download_dir"] = self.default_download_dir
             self._save_locked()
         hd = self.settings["hdrezka"]
         try:
@@ -67,6 +168,23 @@ class SettingsStore:
         hd["password"] = str(hd.get("password") or "")
         if not hd["login"]:
             hd["password"] = ""
+        try:
+            hd["quality"] = normalize_hdrezka_quality(hd.get("quality"))
+        except ValueError:
+            hd["quality"] = "best"
+        gen = self.settings.setdefault("general", dict(DEFAULT_SETTINGS["general"]))
+        gen["download_dir"] = str(gen.get("download_dir") or "").strip()
+        if not gen["download_dir"] and self.default_download_dir:
+            gen["download_dir"] = self.default_download_dir
+        yt = self.settings.setdefault("youtube", dict(DEFAULT_SETTINGS["youtube"]))
+        try:
+            yt["quality"] = normalize_youtube_quality(yt.get("quality"))
+        except ValueError:
+            yt["quality"] = "best"
+        try:
+            yt["codec_order"] = ytdlp.normalize_codec_order(yt.get("codec_order"))
+        except ValueError:
+            yt["codec_order"] = list(ytdlp.DEFAULT_CODEC_ORDER)
 
     def _save_locked(self):
         tmp = self.path + ".tmp"
@@ -99,6 +217,18 @@ class SettingsStore:
             raise ValueError("Очікувався JSON-об'єкт")
         with self.lock:
             data = copy.deepcopy(self.settings)
+            gen_new = payload.get("general")
+            if isinstance(gen_new, dict) and "download_dir" in gen_new:
+                gen = data.setdefault("general", dict(DEFAULT_SETTINGS["general"]))
+                raw = str(gen_new.get("download_dir") or "").strip()
+                if not raw and self.default_download_dir:
+                    raw = self.default_download_dir
+                value = _dir_path(raw)
+                if not os.path.isdir(value):
+                    raise ValueError("Папка завантажень не існує: %s" % value)
+                if not os.access(value, os.W_OK):
+                    raise ValueError("Немає прав на запис у папку: %s" % value)
+                gen["download_dir"] = value
             hd_new = payload.get("hdrezka")
             if isinstance(hd_new, dict):
                 hd = data.setdefault("hdrezka", dict(DEFAULT_SETTINGS["hdrezka"]))
@@ -107,6 +237,8 @@ class SettingsStore:
                     hd["mirror"] = normalize_mirror(hd_new.get("mirror"))
                 if "login" in hd_new:
                     hd["login"] = str(hd_new.get("login") or "").strip()
+                if "quality" in hd_new:
+                    hd["quality"] = normalize_hdrezka_quality(hd_new.get("quality"))
                 password = hd_new.get("password")
                 if password:
                     hd["password"] = str(password)
@@ -114,6 +246,14 @@ class SettingsStore:
                     hd["password"] = ""
                 if not hd["login"]:
                     hd["password"] = ""
+            yt_new = payload.get("youtube")
+            if isinstance(yt_new, dict):
+                yt = data.setdefault("youtube", dict(DEFAULT_SETTINGS["youtube"]))
+                if "quality" in yt_new:
+                    yt["quality"] = normalize_youtube_quality(yt_new.get("quality"))
+                if "codec_order" in yt_new:
+                    yt["codec_order"] = ytdlp.normalize_codec_order(
+                        yt_new.get("codec_order"))
             self.settings = data
             self._save_locked()
             return self._public_locked()
@@ -333,7 +473,9 @@ class HdrezkaProvider:
         page_url = str(payload.get("url") or "").strip()
         if not page_url:
             raise ValueError("Немає URL відео")
-        quality = str(payload.get("quality") or "best").strip() or "best"
+        hd_settings = settings.get("hdrezka") or {}
+        quality = str(payload.get("quality") or hd_settings.get("quality")
+                      or "best").strip() or "best"
         subs = _parse_subs(payload)
         client = make_hdrezka_client(settings)
         raw, final = client.get_html(page_url)
@@ -409,8 +551,10 @@ class HdrezkaProvider:
                 client, video, translator, task["season"], task["episode"])
         else:
             stream = hz.get_stream(client, video, translator)
-        qname, qpremium = hz.resolve_quality(
-            stream["formats"], task.get("quality") or "best")
+        hd_settings = settings.get("hdrezka") or {}
+        qrequested = (task.get("quality") or hd_settings.get("quality")
+                      or "best")
+        qname, qpremium = hz.resolve_quality(stream["formats"], qrequested)
         if qpremium:
             raise RuntimeError(
                 "Якість %s доступна лише з HDrezka Premium (без підписки CDN "
@@ -462,6 +606,19 @@ def _youtube_url_from_entry(entry):
     return None
 
 
+def _youtube_settings(settings):
+    yt = (settings or {}).get("youtube") or {}
+    try:
+        quality = normalize_youtube_quality(yt.get("quality"))
+    except ValueError:
+        quality = "best"
+    try:
+        order = ytdlp.normalize_codec_order(yt.get("codec_order"))
+    except ValueError:
+        order = list(ytdlp.DEFAULT_CODEC_ORDER)
+    return quality, order
+
+
 class YoutubeProvider:
     name = "youtube"
 
@@ -509,9 +666,13 @@ class YoutubeProvider:
             raise ValueError("Потрібен URL відео YouTube")
         info = ytdlp.get_info(url)
         heights = set()
+        codecs = set()
         for fmt in info.get("formats") or []:
             if not isinstance(fmt, dict):
                 continue
+            kind = ytdlp.codec_kind(fmt.get("vcodec"))
+            if kind:
+                codecs.add(kind)
             if fmt.get("vcodec") in (None, "none"):
                 continue
             try:
@@ -523,6 +684,10 @@ class YoutubeProvider:
         formats = [{"name": "best"}]
         for height in sorted(heights, reverse=True):
             formats.append({"name": "%dp" % height, "height": height})
+        codec_list = [
+            {"name": name, "label": ytdlp.CODEC_LABELS[name]}
+            for name in ytdlp.DEFAULT_CODEC_ORDER if name in codecs
+        ]
         subs = []
         for code in sorted((info.get("subtitles") or {}).keys()):
             if not re.match(r"^[A-Za-z0-9_-]+$", str(code)):
@@ -532,6 +697,7 @@ class YoutubeProvider:
             subs.append({"code": code, "title": title})
         return {
             "formats": formats,
+            "codecs": codec_list,
             "subtitles": subs,
             "seasons": [],
             "default_season": None,
@@ -542,8 +708,10 @@ class YoutubeProvider:
         url = ytdlp.canonical_url(payload.get("url"))
         if not url:
             raise ValueError("Потрібен URL відео YouTube")
-        quality = str(payload.get("quality") or "best").strip() or "best"
-        ytdlp.format_selector(quality)
+        default_quality, codec_order = _youtube_settings(settings)
+        quality = str(payload.get("quality") or default_quality).strip() or "best"
+        codec = ytdlp.validate_codec(payload.get("codec"))
+        ytdlp.format_selector(quality, codec=codec, codec_order=codec_order)
         subs = _parse_subs(payload)
         for code in subs:
             if not re.match(r"^[A-Za-z0-9_-]+$", code):
@@ -556,6 +724,8 @@ class YoutubeProvider:
             "name_base": hz.sanitize_filename(title),
             "source_url": url,
             "quality": quality,
+            "codec": codec,
+            "codec_order": list(codec_order),
             "subs": subs,
             "channel": _youtube_channel(info),
         }]
@@ -564,14 +734,22 @@ class YoutubeProvider:
         url = ytdlp.canonical_url(task.get("source_url"))
         if not url:
             raise ValueError("Потрібен URL відео YouTube")
-        quality = str(task.get("quality") or "best")
-        ytdlp.format_selector(quality)
+        default_quality, default_order = _youtube_settings(settings)
+        quality = str(task.get("quality") or default_quality).strip() or "best"
+        codec = ytdlp.validate_codec(task.get("codec"))
+        try:
+            codec_order = ytdlp.normalize_codec_order(task.get("codec_order"))
+        except ValueError:
+            codec_order = default_order
+        ytdlp.format_selector(quality, codec=codec, codec_order=codec_order)
         base = hz.sanitize_filename(task.get("name_base") or task.get("title"))
         filename = base + ".mp4"
         return {
             "kind": "ytdlp",
             "source_url": url,
             "quality": quality,
+            "codec": codec,
+            "codec_order": codec_order,
             "subs": list(task.get("subs") or []),
             "dest_rel": filename,
             "file_name": filename,
@@ -624,13 +802,39 @@ def _probe_direct(url):
         req = urllib.request.Request(url, headers={
             "User-Agent": hz.UA, "Range": "bytes=0-0"})
         with urllib.request.urlopen(req, timeout=20) as resp:
+            size = None
+            content_range = resp.headers.get("Content-Range") or ""
+            if "/" in content_range:
+                tail = content_range.rsplit("/", 1)[1].strip()
+                if tail.isdigit():
+                    size = int(tail)
+            if size is None:
+                length = (resp.headers.get("Content-Length") or "").strip()
+                if length.isdigit():
+                    size = int(length)
             return {
                 "final_url": resp.geturl(),
                 "content_type": (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower(),
                 "disposition": resp.headers.get("Content-Disposition") or "",
+                "size": size,
             }
     except Exception:
         return {}
+
+
+def probe_url(url):
+    value = validate_direct_url(url)
+    info = _probe_direct(value)
+    if not info:
+        raise RuntimeError("Не вдалося отримати інформацію про файл за URL")
+    filename = _direct_filename({"url": value, "filename": None}, info)
+    return {
+        "url": value,
+        "final_url": info.get("final_url") or value,
+        "filename": filename,
+        "content_type": info.get("content_type") or "",
+        "size": info.get("size"),
+    }
 
 
 def _direct_filename(task, probe):

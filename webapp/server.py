@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import providers, tasks
+from . import providers, tasks, ytdlp
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY = 1024 * 1024
@@ -223,12 +223,42 @@ def _make_handler(manager):
                         result = providers.test_mirror(body.get("mirror"))
                         self._send_json(result)
                         return
+                    if path == "/api/settings/check-dir":
+                        result = providers.check_download_dir(body.get("path"))
+                        self._send_json(result)
+                        return
+                    if path == "/api/settings/create-dir":
+                        result = providers.create_download_dir(body.get("path"))
+                        self._send_json(result)
+                        return
+                    if path == "/api/probe":
+                        result = providers.probe_url(body.get("url"))
+                        self._send_json(result)
+                        return
                     if path in ("/api/resolve", "/api/stream", "/api/tasks"):
-                        provider = providers.get_provider(body.get("provider") or "hdrezka")
                         settings = self.server.settings_store.get()
                         if path == "/api/resolve":
+                            name = body.get("provider") or "hdrezka"
+                            if name == "auto":
+                                detected = providers.detect_provider(
+                                    body.get("query"), settings)
+                                if not detected:
+                                    self._send_json({
+                                        "kind": "unknown",
+                                        "query": body.get("query") or "",
+                                    })
+                                    return
+                                provider = providers.get_provider(detected)
+                                result = provider.resolve(settings, body)
+                                if isinstance(result, dict):
+                                    result["provider"] = detected
+                                self._send_json(result)
+                                return
+                            provider = providers.get_provider(name)
                             self._send_json(provider.resolve(settings, body))
                             return
+                        provider = providers.get_provider(
+                            body.get("provider") or "hdrezka")
                         if path == "/api/stream":
                             self._send_json(provider.stream(settings, body))
                             return
@@ -302,7 +332,10 @@ def main(argv=None):
     parser.add_argument("--downloads", default=os.environ.get("DOWNLOADS_DIR", "downloads"))
     parser.add_argument("--data", default=os.environ.get("DATA_DIR", "data"))
     args = parser.parse_args(argv)
-    settings_store = providers.SettingsStore(args.data)
+    ytdlp.configure(args.data)
+    ytdlp.start_updater(args.data)
+    settings_store = providers.SettingsStore(
+        args.data, default_download_dir=os.path.abspath(args.downloads))
     manager = tasks.TaskManager(args.downloads, args.data, settings_store)
     server = make_server(args.host, args.port, manager, settings_store)
     shown_host = "localhost" if args.host in ("0.0.0.0", "::") else args.host
