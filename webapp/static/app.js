@@ -743,7 +743,7 @@
         ? codecLabel(codec)
         : "за пріоритетом (" + orderText + ")";
       note.textContent = "YouTube: " + quality + ", кодек " + codecText +
-        "; yt-dlp + ffmpeg об'єднують доріжки у MP4, субтитри — у VTT.";
+        "; yt-dlp + ffmpeg об'єднують доріжки у MP4, субтитри — у VTT; SponsorBlock вирізає свої сегменти.";
       return;
     }
     const quality = $("#add-quality").value;

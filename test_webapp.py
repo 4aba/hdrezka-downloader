@@ -965,6 +965,7 @@ class YoutubeProviderTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-o") + 1],
                          "/tmp/work/media.%(ext)s")
         self.assertEqual(cmd[cmd.index("--sub-langs") + 1], "uk")
+        self.assertEqual(cmd[cmd.index("--sponsorblock-remove") + 1], "default")
         self.assertIn("--js-runtimes", cmd)
         self.assertEqual(cmd[-1], self.URL)
 

@@ -252,6 +252,8 @@ def download_cmd(job, work_dir):
             codec_order=job.get("codec_order")),
         "-o", out_template,
         "--progress-template", PROGRESS_TEMPLATE,
+        # Вирізати сегменти SponsorBlock (реклама, інтро/аутро тощо; без filler).
+        "--sponsorblock-remove", "default",
         *runtime_args(),
         *subtitle_args(job.get("subs") or []),
         job["source_url"],

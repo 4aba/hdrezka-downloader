@@ -65,6 +65,13 @@ Docker-образ містить `ffmpeg`, `nodejs` і початковий бі
 `yt-dlp` у `PATH` або в `<data>/bin/yt-dlp` (плюс `ffmpeg` і `nodejs >= 22`
 або `deno >= 2.3`).
 
+Завантаження YouTube іде з `--sponsorblock-remove default`: після склеювання
+доріжок `ffmpeg` вирізає сегменти з бази SponsorBlock (`sponsor`, `intro`,
+`outro`, `selfpromo`, `preview`, `interaction`, `music_offtopic`, `hook`;
+`filler` не чіпається). Потрібен доступ до `https://sponsor.ajay.app`; якщо
+API не відповідає, `yt-dlp` завершує задачу помилкою вже після завантаження
+(файл лишається в `<файл>.ytdlp/`).
+
 Обмеження YouTube-провайдера:
 
 - лише окремі відео (плейлисти й канали не підтримуються);
