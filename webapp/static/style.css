@@ -219,6 +219,25 @@ input, select { background: #fff; }
 .video-meta .vtitle { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
 .video-meta .vsub { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.playlist-box { margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.playlist-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap; padding: 8px 10px; background: #fafbfc;
+  border-bottom: 1px solid var(--border);
+}
+.playlist-head .hint { margin: 0; }
+.playlist-buttons { display: flex; gap: 6px; }
+.playlist-buttons .btn { min-height: 30px; padding: 3px 9px; font-size: 12px; }
+.playlist-list { max-height: 220px; overflow: auto; padding: 4px 10px; display: flex; flex-direction: column; }
+.playlist-item {
+  display: flex; align-items: flex-start; gap: 8px; padding: 6px 0;
+  font-size: 13px; color: var(--text); cursor: pointer;
+  border-bottom: 1px solid var(--border);
+}
+.playlist-item:last-child { border-bottom: 0; }
+.playlist-item input { width: 18px; height: 18px; flex: 0 0 auto; margin: 1px 0 0; }
+.playlist-item .ptitle { overflow-wrap: anywhere; }
+.playlist-item .pmeta { color: var(--muted); font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
 .form-grid label, .modal-body > label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
 .modal select, .modal input[type=text], .modal input[type=url], .modal input[type=password] {
   width: 100%; min-height: 38px; padding: 7px 9px;

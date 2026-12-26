@@ -97,6 +97,16 @@
     </div>
     <div class="modal-body">
       <div id="add-video-meta" class="video-meta"></div>
+      <div id="playlist-box" class="playlist-box hidden">
+        <div class="playlist-head">
+          <span id="playlist-summary" class="hint" aria-live="polite"></span>
+          <div class="playlist-buttons">
+            <button type="button" id="playlist-all" class="btn">Вибрати всі</button>
+            <button type="button" id="playlist-none" class="btn">Зняти всі</button>
+          </div>
+        </div>
+        <div id="playlist-list" class="playlist-list"></div>
+      </div>
       <div class="form-grid">
         <label id="translator-field">Озвучка
           <select id="add-translator"></select>

@@ -12,6 +12,8 @@ import urllib.parse
 import urllib.request
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,128}$")
+PLAYLIST_MAX = 200
 PROGRESS_PREFIX = "YTDLP-PROGRESS|"
 PROGRESS_TEMPLATE = (
     "download:" + PROGRESS_PREFIX
@@ -70,6 +72,23 @@ def canonical_url(value):
     if vid and VIDEO_ID_RE.match(vid):
         return "https://www.youtube.com/watch?v=" + vid
     return None
+
+
+def canonical_playlist_url(value):
+    """Канонічний URL плейлиста YouTube (/playlist?list=...) або None."""
+    text = str(value or "").strip()
+    if not re.match(r"^https?://", text, re.I):
+        return None
+    parsed = urllib.parse.urlsplit(text)
+    host = (parsed.hostname or "").lower()
+    if host not in _YOUTUBE_HOSTS:
+        return None
+    if parsed.path.rstrip("/") != "/playlist":
+        return None
+    list_id = (urllib.parse.parse_qs(parsed.query).get("list") or [""])[0].strip()
+    if not list_id or not PLAYLIST_ID_RE.match(list_id):
+        return None
+    return "https://www.youtube.com/playlist?list=" + list_id
 
 
 def is_youtube_url(value):
@@ -217,6 +236,20 @@ def get_info(url, timeout=90):
         raise RuntimeError("yt-dlp повернув некоректні метадані")
     if not isinstance(info, dict):
         raise RuntimeError("yt-dlp повернув некоректні метадані")
+    return info
+
+
+def get_playlist(url, limit=PLAYLIST_MAX, timeout=90):
+    """Плоский список відео плейлиста без завантаження."""
+    args = ["--flat-playlist", "--dump-single-json", "--skip-download",
+            "--playlist-end", str(limit), *runtime_args(), url]
+    raw = _run_json_cmd(args, timeout)
+    try:
+        info = json.loads(raw)
+    except ValueError:
+        raise RuntimeError("yt-dlp повернув некоректні дані плейлиста")
+    if not isinstance(info, dict):
+        raise RuntimeError("yt-dlp повернув некоректні дані плейлиста")
     return info
 
 

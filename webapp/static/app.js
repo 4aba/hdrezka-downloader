@@ -10,6 +10,7 @@
     lastTasksJson: "",
     filter: "all",
     video: null,
+    playlist: null,
     stream: null,
     streamSeq: 0,
     results: [],
@@ -142,6 +143,7 @@
     if (!el) return;
     el.classList.add("hidden");
     if (id === "delete-modal") state.pendingDelete = null;
+    if (id === "add-modal") state.playlist = null;
     if (id === "player-modal") stopPlayer();
   }
 
@@ -502,6 +504,15 @@
       state.resultsProvider = realProvider;
       renderResults(data.items || []);
       openModal("results-modal");
+    } else if (data.kind === "playlist") {
+      const pl = data.playlist || {};
+      openAddModal({
+        provider: "youtube",
+        url: "",
+        title: pl.title || "Плейлист YouTube",
+        channel: pl.channel || "",
+        playlist: true,
+      }, pl);
     } else if (data.kind === "video") {
       openAddModal(data.video);
     } else {
@@ -652,8 +663,60 @@
     }
   }
 
-  function openAddModal(video) {
+  function selectedPlaylistEntries() {
+    if (!state.playlist) return [];
+    return $$("#playlist-list input[type=checkbox]:checked")
+      .map((el) => (state.playlist.entries || [])[Number(el.value)])
+      .filter(Boolean);
+  }
+
+  function updateAddConfirm() {
+    const formats = (state.stream && state.stream.formats) || [];
+    const selected = state.playlist ? selectedPlaylistEntries().length : null;
+    const btn = $("#add-confirm");
+    btn.disabled = formats.length === 0 || (state.playlist !== null && selected === 0);
+    btn.textContent = state.playlist
+      ? "Додати в чергу" + (selected ? " (" + selected + ")" : "")
+      : "Додати в чергу";
+  }
+
+  function updatePlaylistSummary() {
+    if (!state.playlist) return;
+    const total = (state.playlist.entries || []).length;
+    const selected = selectedPlaylistEntries().length;
+    let text = "Вибрано " + selected + " із " + total;
+    if (state.playlist.truncated) {
+      text += " · у плейлисті всього " +
+        (state.playlist.total || "більше") + ", показано перші " + total;
+    }
+    $("#playlist-summary").textContent = text;
+    updateAddConfirm();
+  }
+
+  function renderPlaylist(playlist) {
+    const box = $("#playlist-box");
+    const list = $("#playlist-list");
+    if (!playlist) {
+      box.classList.add("hidden");
+      list.innerHTML = "";
+      $("#playlist-summary").textContent = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    const entries = playlist.entries || [];
+    list.innerHTML = entries.map((entry, i) => {
+      const meta = [entry.channel, entry.duration_text].filter(Boolean).join(" · ");
+      return `<label class="playlist-item">
+        <input type="checkbox" value="${i}" checked>
+        <span><div class="ptitle">${esc(entry.title)}</div>${meta ? `<div class="pmeta">${esc(meta)}</div>` : ""}</span>
+      </label>`;
+    }).join("");
+    updatePlaylistSummary();
+  }
+
+  function openAddModal(video, playlist) {
     state.video = video;
+    state.playlist = playlist || null;
     state.stream = null;
     state.streamSeq += 1;
     const meta = $("#add-video-meta");
@@ -661,6 +724,7 @@
     if (isYt) {
       const parts = ["YouTube"];
       if (video.channel) parts.push(video.channel);
+      if (video.playlist) parts.push("плейлист");
       if (video.duration_text) parts.push(video.duration_text);
       meta.innerHTML = `<div class="vtitle">${esc(video.title)}</div>
         <div class="vsub">${esc(parts.join(" · "))}</div>`;
@@ -693,8 +757,10 @@
     $("#add-episodes").value = "all";
     $("#add-subs").innerHTML = '<span class="hint">Завантаження...</span>';
     $("#series-fields").classList.add("hidden");
+    renderPlaylist(state.playlist);
     setAddError("");
     $("#add-confirm").disabled = true;
+    $("#add-confirm").textContent = "Додати в чергу";
     openModal("add-modal");
     loadStream();
   }
@@ -714,7 +780,9 @@
       const data = await api("/api/stream", {
         method: "POST",
         body: isYt
-          ? { provider: "youtube", url: video.url }
+          ? (video.playlist
+            ? { provider: "youtube", playlist: true }
+            : { provider: "youtube", url: video.url })
           : { provider: video.provider || "hdrezka", url: video.url, translator_id: translatorId },
       });
       if (seq !== state.streamSeq) return;
@@ -818,7 +886,7 @@
       $("#series-fields").classList.add("hidden");
     }
     updateQualityNote();
-    $("#add-confirm").disabled = formats.length === 0;
+    updateAddConfirm();
     if (!formats.length) setAddError("Немає доступних якостей для цього потоку");
   }
 
@@ -829,26 +897,57 @@
   $("#add-quality").addEventListener("change", updateQualityNote);
   $("#add-codec").addEventListener("change", updateQualityNote);
 
+  $("#playlist-list").addEventListener("change", updatePlaylistSummary);
+  $("#playlist-all").addEventListener("click", () => {
+    $$("#playlist-list input[type=checkbox]").forEach((el) => { el.checked = true; });
+    updatePlaylistSummary();
+  });
+  $("#playlist-none").addEventListener("click", () => {
+    $$("#playlist-list input[type=checkbox]").forEach((el) => { el.checked = false; });
+    updatePlaylistSummary();
+  });
+
   $("#add-confirm").addEventListener("click", async () => {
     const video = state.video;
     if (!video || !state.stream) return;
     const btn = $("#add-confirm");
     btn.disabled = true;
     setAddError("");
-    const body = {
-      provider: video.provider || "hdrezka",
-      url: video.url,
-      quality: $("#add-quality").value || "best",
-      subs: $$("#add-subs input:checked").map((c) => c.value),
-    };
-    if (body.provider === "youtube") {
-      body.codec = $("#add-codec").value || null;
+    let body;
+    if (state.playlist) {
+      const entries = selectedPlaylistEntries();
+      if (!entries.length) {
+        setAddError("Виберіть хоча б одне відео плейлиста");
+        btn.disabled = false;
+        return;
+      }
+      body = {
+        provider: "youtube",
+        entries: entries.map((e) => ({
+          url: e.url,
+          title: e.title,
+          channel: e.channel || "",
+        })),
+        quality: $("#add-quality").value || "best",
+        codec: $("#add-codec").value || null,
+        subs: $$("#add-subs input:checked").map((c) => c.value),
+      };
     } else {
-      body.translator_id = $("#add-translator").value;
-    }
-    if (body.provider !== "youtube" && video.series) {
-      body.season = $("#add-season").value || "all";
-      body.episodes = $("#add-episodes").value.trim() || "all";
+      body = {
+        provider: video.provider || "hdrezka",
+        url: video.url,
+        quality: $("#add-quality").value || "best",
+        subs: $$("#add-subs input:checked").map((c) => c.value),
+      };
+      if (body.provider === "youtube") {
+        body.codec = $("#add-codec").value || null;
+      } else {
+        body.translator_id = $("#add-translator").value;
+      }
+      if (body.provider !== "youtube" && video.series) {
+        body.season = $("#add-season").value || "all";
+        body.episodes = $("#add-episodes").value.trim() || "all";
+      }
     }
     try {
       const data = await api("/api/tasks", { method: "POST", body });

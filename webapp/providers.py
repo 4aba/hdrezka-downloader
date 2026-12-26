@@ -649,6 +649,47 @@ def _youtube_url_from_entry(entry):
     return None
 
 
+def _youtube_playlist_payload(info):
+    channel = _youtube_channel(info)
+    raw_entries = info.get("entries")
+    if not isinstance(raw_entries, list):
+        raw_entries = []
+    entries = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        url = _youtube_url_from_entry(entry)
+        if not url:
+            continue
+        title = str(entry.get("title") or "YouTube").strip()
+        if title in ("[Deleted video]", "[Private video]"):
+            continue
+        entries.append({
+            "url": url,
+            "title": title,
+            "channel": _youtube_channel(entry) or channel,
+            "duration_text": ytdlp.format_duration(entry.get("duration")),
+        })
+    total = info.get("playlist_count")
+    if not isinstance(total, int):
+        total = info.get("n_entries")
+    if not isinstance(total, int):
+        total = len(raw_entries)
+    return {
+        "title": str(info.get("title") or "Плейлист YouTube").strip(),
+        "channel": channel,
+        "entries": entries,
+        "total": total,
+        "truncated": len(raw_entries) < total,
+    }
+
+
+def _is_youtube_mix(url):
+    list_id = (urllib.parse.parse_qs(
+        urllib.parse.urlsplit(url).query).get("list") or [""])[0]
+    return list_id.upper().startswith("RD")
+
+
 def _youtube_settings(settings):
     yt = (settings or {}).get("youtube") or {}
     try:
@@ -673,9 +714,19 @@ class YoutubeProvider:
         if url:
             info = ytdlp.get_info(url)
             return {"kind": "video", "video": self._video_payload(info, url)}
+        playlist_url = ytdlp.canonical_playlist_url(query)
+        if playlist_url:
+            if _is_youtube_mix(playlist_url):
+                raise ValueError(
+                    "YouTube-мікси (list=RD…) не підтримуються: список формується динамічно")
+            playlist = _youtube_playlist_payload(
+                ytdlp.get_playlist(playlist_url))
+            if not playlist["entries"]:
+                raise RuntimeError("Плейлист порожній або недоступний")
+            return {"kind": "playlist", "playlist": playlist}
         if ytdlp.is_youtube_url(query):
             raise ValueError(
-                "Підтримуються лише окремі відео YouTube, без плейлистів і каналів")
+                "Підтримуються окремі відео та плейлисти (/playlist?list=…); канали не підтримуються")
         items = []
         for entry in ytdlp.search(query):
             item_url = _youtube_url_from_entry(entry)
@@ -704,6 +755,26 @@ class YoutubeProvider:
         }
 
     def stream(self, settings, payload):
+        if payload.get("playlist"):
+            formats = [{"name": "best"}]
+            for height in (2160, 1440, 1080, 720, 480, 360):
+                formats.append({"name": "%dp" % height, "height": height})
+            codec_list = [
+                {"name": name, "label": ytdlp.CODEC_LABELS[name]}
+                for name in ytdlp.DEFAULT_CODEC_ORDER
+            ]
+            subs = [
+                {"code": code, "title": title}
+                for code, title in YOUTUBE_SUB_LANGS.items()
+            ]
+            return {
+                "formats": formats,
+                "codecs": codec_list,
+                "subtitles": subs,
+                "seasons": [],
+                "default_season": None,
+                "default_episode": None,
+            }
         url = ytdlp.canonical_url(payload.get("url"))
         if not url:
             raise ValueError("Потрібен URL відео YouTube")
@@ -748,9 +819,6 @@ class YoutubeProvider:
         }
 
     def build_tasks(self, settings, payload):
-        url = ytdlp.canonical_url(payload.get("url"))
-        if not url:
-            raise ValueError("Потрібен URL відео YouTube")
         default_quality, codec_order = _youtube_settings(settings)
         quality = str(payload.get("quality") or default_quality).strip() or "best"
         codec = ytdlp.validate_codec(payload.get("codec"))
@@ -759,6 +827,36 @@ class YoutubeProvider:
         for code in subs:
             if not re.match(r"^[A-Za-z0-9_-]+$", code):
                 raise ValueError("Некоректний код субтитрів: %s" % code)
+        entries = payload.get("entries")
+        if entries is not None:
+            if not isinstance(entries, list) or not entries:
+                raise ValueError("Виберіть хоча б одне відео плейлиста")
+            if len(entries) > ytdlp.PLAYLIST_MAX:
+                raise ValueError(
+                    "Забагато відео за раз (максимум %d)" % ytdlp.PLAYLIST_MAX)
+            metas = []
+            for raw in entries:
+                if not isinstance(raw, dict):
+                    raise ValueError("Некоректний елемент плейлиста")
+                url = ytdlp.canonical_url(raw.get("url"))
+                if not url:
+                    raise ValueError("Некоректний URL відео YouTube")
+                title = str(raw.get("title") or "YouTube").strip()
+                metas.append({
+                    "provider": self.name,
+                    "title": title,
+                    "name_base": hz.sanitize_filename(title),
+                    "source_url": url,
+                    "quality": quality,
+                    "codec": codec,
+                    "codec_order": list(codec_order),
+                    "subs": list(subs),
+                    "channel": str(raw.get("channel") or "").strip(),
+                })
+            return metas
+        url = ytdlp.canonical_url(payload.get("url"))
+        if not url:
+            raise ValueError("Потрібен URL відео YouTube")
         info = ytdlp.get_info(url)
         title = str(info.get("title") or "YouTube").strip()
         return [{

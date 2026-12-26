@@ -873,7 +873,139 @@ class YoutubeProviderTests(unittest.TestCase):
             provider.build_tasks({}, {"url": self.URL, "quality": "1080p Ultra"})
         with self.assertRaises(ValueError):
             provider.resolve({}, {
+                "query": "https://www.youtube.com/@channel"})
+
+    def test_canonical_playlist_url(self):
+        self.assertEqual(
+            ytdlp.canonical_playlist_url(
+                "https://www.youtube.com/playlist?list=PL123"),
+            "https://www.youtube.com/playlist?list=PL123")
+        self.assertEqual(
+            ytdlp.canonical_playlist_url(
+                "https://m.youtube.com/playlist?list=PLabc_-1&si=x"),
+            "https://www.youtube.com/playlist?list=PLabc_-1")
+        self.assertEqual(
+            ytdlp.canonical_playlist_url(
+                "https://music.youtube.com/playlist?list=OLAK5uy_abc"),
+            "https://www.youtube.com/playlist?list=OLAK5uy_abc")
+        for bad in (
+            self.URL,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123",
+            "https://www.youtube.com/playlist",
+            "https://www.youtube.com/playlist?list=",
+            "https://www.youtube.com/playlist?list=bad%20id",
+            "https://www.youtube.com/@channel",
+            "https://example.com/playlist?list=PL123",
+        ):
+            self.assertIsNone(ytdlp.canonical_playlist_url(bad), bad)
+
+    def test_resolve_playlist_and_mix_rejected(self):
+        provider = providers.YoutubeProvider()
+        info = {
+            "title": "Мій плейлист",
+            "channel": "Канал",
+            "playlist_count": 250,
+            "entries": [
+                {"id": "dQw4w9WgXcQ", "title": "Перше", "duration": 61},
+                {"url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                 "title": "Друге", "channel": "Інший", "duration": 3661},
+                {"id": "deleted0001", "title": "[Deleted video]"},
+                {"title": "Без id"},
+                {"id": "bbbbbbbbbbb", "title": "Третє"},
+            ],
+        }
+        with mock.patch.object(ytdlp, "get_playlist", return_value=info) as gp:
+            result = provider.resolve({}, {
                 "query": "https://www.youtube.com/playlist?list=PL123"})
+        gp.assert_called_once_with("https://www.youtube.com/playlist?list=PL123")
+        self.assertEqual(result["kind"], "playlist")
+        pl = result["playlist"]
+        self.assertEqual(pl["title"], "Мій плейлист")
+        self.assertEqual(pl["channel"], "Канал")
+        self.assertTrue(pl["truncated"])
+        self.assertEqual(pl["total"], 250)
+        self.assertEqual(len(pl["entries"]), 3)
+        first, second, third = pl["entries"]
+        self.assertEqual(first, {
+            "url": self.URL, "title": "Перше",
+            "channel": "Канал", "duration_text": "1:01"})
+        self.assertEqual(second["url"],
+                         "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+        self.assertEqual(second["channel"], "Інший")
+        self.assertEqual(second["duration_text"], "1:01:01")
+        self.assertEqual(third["url"],
+                         "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+        self.assertEqual(third["channel"], "Канал")
+
+        with self.assertRaises(ValueError):
+            provider.resolve({}, {
+                "query": "https://www.youtube.com/playlist?list=RDmix123"})
+        with mock.patch.object(ytdlp, "get_playlist",
+                               return_value={"title": "Порожній", "entries": []}):
+            with self.assertRaises(RuntimeError):
+                provider.resolve({}, {
+                    "query": "https://www.youtube.com/playlist?list=PLempty"})
+
+    def test_playlist_stream_and_build_tasks(self):
+        provider = providers.YoutubeProvider()
+        stream = provider.stream({}, {"playlist": True})
+        self.assertEqual(
+            [f["name"] for f in stream["formats"]],
+            ["best", "2160p", "1440p", "1080p", "720p", "480p", "360p"])
+        self.assertEqual([c["name"] for c in stream["codecs"]],
+                         list(ytdlp.DEFAULT_CODEC_ORDER))
+        self.assertEqual(stream["subtitles"][0],
+                         {"code": "uk", "title": "Українська"})
+
+        payload = {
+            "entries": [
+                {"url": "https://youtu.be/dQw4w9WgXcQ",
+                 "title": "Перше / відео", "channel": "Канал"},
+                {"url": "https://www.youtube.com/watch?v=aaaaaaaaaaa&list=PL1",
+                 "title": "Друге: [x]", "channel": ""},
+            ],
+            "quality": "1080p",
+            "subs": ["uk"],
+        }
+        with mock.patch.object(ytdlp, "get_info",
+                               side_effect=AssertionError("get_info не потрібен")):
+            metas = provider.build_tasks({
+                "youtube": {"codec_order": ["h264", "av1"]},
+            }, payload)
+        self.assertEqual(len(metas), 2)
+        first, second = metas
+        self.assertEqual(first["provider"], "youtube")
+        self.assertEqual(first["title"], "Перше / відео")
+        self.assertNotIn("/", first["name_base"])
+        self.assertEqual(first["source_url"], self.URL)
+        self.assertEqual(first["quality"], "1080p")
+        self.assertIsNone(first["codec"])
+        self.assertEqual(first["codec_order"], ["h264", "av1"])
+        self.assertEqual(first["subs"], ["uk"])
+        self.assertEqual(first["channel"], "Канал")
+        self.assertEqual(second["source_url"],
+                         "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+        self.assertEqual(second["channel"], "")
+        job = provider.prepare({}, first)
+        self.assertEqual(job["kind"], "ytdlp")
+        self.assertEqual(job["source_url"], self.URL)
+        self.assertEqual(job["subs"], ["uk"])
+        self.assertTrue(job["dest_rel"].endswith(".mp4"))
+
+        with mock.patch.object(ytdlp, "get_info",
+                               side_effect=AssertionError("get_info не потрібен")):
+            with self.assertRaises(ValueError):
+                provider.build_tasks({}, {"entries": []})
+            with self.assertRaises(ValueError):
+                provider.build_tasks({}, {"entries": [{"url": "not a url"}]})
+            with self.assertRaises(ValueError):
+                provider.build_tasks({}, {"entries": ["bad"]})
+            with self.assertRaises(ValueError):
+                provider.build_tasks({}, {"entries": [
+                    {"url": self.URL}] * (ytdlp.PLAYLIST_MAX + 1)})
+            with self.assertRaises(ValueError):
+                provider.build_tasks({}, {"entries": [{"url": self.URL}],
+                                          "quality": "1080p Ultra"})
 
     def test_codec_priority_and_explicit_codec(self):
         self.assertEqual(
