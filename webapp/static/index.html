@@ -266,6 +266,25 @@
   </div>
 </div>
 
+<!-- Модальне вікно: прибирання завдання -->
+<div id="delete-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="delete-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="delete-title">Прибрати завантаження</h2>
+      <button type="button" class="icon-btn" data-close="delete-modal" aria-label="Закрити">×</button>
+    </div>
+    <div class="modal-body">
+      <p id="delete-text" class="unknown-text"></p>
+      <p id="delete-hint" class="hint"></p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close="delete-modal">Скасувати</button>
+      <button type="button" id="delete-record" class="btn">Тільки запис</button>
+      <button type="button" id="delete-file" class="btn primary">Видалити файл і запис</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body>

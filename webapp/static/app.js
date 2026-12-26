@@ -18,6 +18,7 @@
     codecOrder: ["av1", "hevc", "vp9", "h264"],
     unknownValue: "",
     unknownProbe: null,
+    pendingDelete: null,
     toastTimer: null,
   };
 
@@ -140,6 +141,7 @@
     const el = document.getElementById(id);
     if (!el) return;
     el.classList.add("hidden");
+    if (id === "delete-modal") state.pendingDelete = null;
     if (id === "player-modal") stopPlayer();
   }
 
@@ -221,7 +223,7 @@
     const btn = (action, label, extra) =>
       `<button type="button" class="btn${extra ? " " + extra : ""}" data-action="${action}">${label}</button>`;
     if (st === "downloading" || st === "queued") {
-      return btn("pause", "Пауза") + btn("delete", "Скасувати");
+      return btn("pause", "Пауза") + btn("cancel", "Скасувати");
     }
     if (st === "paused") {
       return btn("resume", "Продовжити", "primary") + btn("delete", "Прибрати");
@@ -361,6 +363,42 @@
     renderTasks();
   });
 
+  function openDeleteModal(task) {
+    state.pendingDelete = task;
+    $("#delete-text").textContent = "Прибрати «" + (task.title || task.file_name || task.id) + "»?";
+    if (task.status === "done") {
+      $("#delete-hint").textContent = "«Видалити файл і запис» прибере готовий файл із диска. «Тільки запис» залишить файл у теці завантажень.";
+    } else {
+      $("#delete-hint").textContent = "Незавершене завантаження буде зупинено. «Видалити файл і запис» прибере частковий файл, «Тільки запис» залишить його на диску.";
+    }
+    openModal("delete-modal");
+  }
+
+  async function confirmDelete(deleteFile) {
+    const task = state.pendingDelete;
+    if (!task) return;
+    const fileBtn = $("#delete-file");
+    const recordBtn = $("#delete-record");
+    fileBtn.disabled = true;
+    recordBtn.disabled = true;
+    try {
+      const url = "/api/tasks/" + encodeURIComponent(task.id) +
+        (deleteFile ? "?delete_file=1" : "");
+      await api(url, { method: "DELETE" });
+      closeModal("delete-modal");
+      state.lastTasksJson = "";
+      await refreshTasks();
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      fileBtn.disabled = false;
+      recordBtn.disabled = false;
+    }
+  }
+
+  $("#delete-file").addEventListener("click", () => confirmDelete(true));
+  $("#delete-record").addEventListener("click", () => confirmDelete(false));
+
   $("#tasks-body").addEventListener("click", async (ev) => {
     const btn = ev.target.closest("[data-action]");
     if (!btn) return;
@@ -376,12 +414,17 @@
       openPlayer(id);
       return;
     }
+    if (action === "delete") {
+      const task = state.tasks.find((t) => t.id === id);
+      if (task) openDeleteModal(task);
+      return;
+    }
     btn.disabled = true;
     try {
       if (action === "pause" || action === "resume") {
         await api("/api/tasks/" + id + "/" + action, { method: "POST", body: {} });
-      } else if (action === "delete") {
-        await api("/api/tasks/" + id, { method: "DELETE" });
+      } else if (action === "cancel") {
+        await api("/api/tasks/" + encodeURIComponent(id) + "?delete_file=1", { method: "DELETE" });
       }
       state.lastTasksJson = "";
       await refreshTasks();

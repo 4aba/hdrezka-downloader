@@ -283,7 +283,11 @@ def _make_handler(manager):
                 if method == "DELETE":
                     match = re.match(r"^/api/tasks/([^/]+)$", path)
                     if match:
-                        self.server.task_manager.remove_task(match.group(1))
+                        query = urllib.parse.parse_qs(parsed.query)
+                        delete_file = (query.get("delete_file") or [""])[0].lower() in (
+                            "1", "true", "yes")
+                        self.server.task_manager.remove_task(
+                            match.group(1), delete_file=delete_file)
                         self._send_json({"ok": True})
                         return
                     self._send_error_json(404, "Не знайдено")

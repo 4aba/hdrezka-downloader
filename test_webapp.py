@@ -447,6 +447,79 @@ class WebAppIntegrationTests(unittest.TestCase):
         self.settings.update({"general": {"download_dir": other}})
         self.assertEqual(self.manager.file_path(task_id), expected)
 
+    def test_remove_task_record_only_and_delete_file(self):
+        def make_direct_task(filename):
+            metas = providers.get_provider("direct").build_tasks({}, {
+                "url": self.file_base + "/clip.mp4", "filename": filename})
+            return self.manager.add_tasks(metas)[0]["id"]
+
+        first_id = make_direct_task("first.mp4")
+        first = self._wait_done(first_id)
+        self.assertEqual(first["status"], "done", first)
+        first_path = self.manager.file_path(first_id)
+        self.assertTrue(os.path.isfile(first_path))
+
+        app = server.make_server("127.0.0.1", 0, self.manager, self.settings)
+        thread = threading.Thread(target=app.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:%d" % app.server_address[1]
+
+        def delete(task_id, query=""):
+            req = urllib.request.Request(
+                base + "/api/tasks/" + task_id + query, method="DELETE")
+            with urllib.request.urlopen(req) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            self.assertEqual(delete(first_id), {"ok": True})
+            self.assertIsNone(self.manager.get_task(first_id))
+            self.assertTrue(os.path.isfile(first_path))
+
+            second_id = make_direct_task("second.mp4")
+            second = self._wait_done(second_id)
+            self.assertEqual(second["status"], "done", second)
+            second_path = self.manager.file_path(second_id)
+            sidecar = os.path.splitext(second_path)[0] + ".ukr.vtt"
+            with open(sidecar, "w", encoding="utf-8") as f:
+                f.write("WEBVTT")
+            with self.manager.lock:
+                self.manager.tasks[second_id]["subs"] = [{"code": "ukr"}]
+            self.assertEqual(delete(second_id, "?delete_file=1"), {"ok": True})
+            self.assertIsNone(self.manager.get_task(second_id))
+            self.assertFalse(os.path.exists(second_path))
+            self.assertFalse(os.path.exists(sidecar))
+
+            partial = os.path.join(self.downloads, "partial.mp4.part")
+            with open(partial, "wb") as f:
+                f.write(b"part")
+            with self.manager.lock:
+                self.manager.tasks["partial1"] = {
+                    "id": "partial1", "provider": "direct",
+                    "title": "partial", "status": "paused",
+                    "dest_rel": "partial.mp4",
+                    "download_dir": self.downloads,
+                    "subs": [],
+                }
+                self.manager._save_locked()
+            self.manager.remove_task("partial1", delete_file=False)
+            self.assertTrue(os.path.exists(partial))
+            self.assertIsNone(self.manager.get_task("partial1"))
+
+            with self.manager.lock:
+                self.manager.tasks["partial2"] = {
+                    "id": "partial2", "provider": "direct",
+                    "title": "partial", "status": "paused",
+                    "dest_rel": "partial.mp4",
+                    "download_dir": self.downloads,
+                    "subs": [],
+                }
+                self.manager._save_locked()
+            self.manager.remove_task("partial2", delete_file=True)
+            self.assertFalse(os.path.exists(partial))
+        finally:
+            app.shutdown()
+            app.server_close()
+
     def test_auto_resolve_probe_and_dir_api(self):
         app = server.make_server("127.0.0.1", 0, self.manager, self.settings)
         thread = threading.Thread(target=app.serve_forever, daemon=True)

@@ -180,7 +180,7 @@ class TaskManager:
             self.queue.put(task_id)
             return copy.deepcopy(task)
 
-    def remove_task(self, task_id):
+    def remove_task(self, task_id, delete_file=False):
         with self.lock:
             task = self.tasks.pop(task_id, None)
             if task is None:
@@ -188,16 +188,21 @@ class TaskManager:
             ctrl = self.controls.get(task_id)
             rel = task.get("dest_rel")
             base_dir = self._task_dir(task)
-            if task.get("status") == "done":
-                rel = None  # готовий файл лишається на диску
+            delete_final = bool(delete_file and task.get("status") == "done")
+            do_remove = bool(delete_file and rel)
             if ctrl:
-                if ctrl.get("delete_rel") is None:
+                if do_remove and ctrl.get("delete_rel") is None:
                     ctrl["delete_rel"] = rel
                     ctrl["delete_dir"] = base_dir
+                    ctrl["delete_final"] = delete_final
+                    ctrl["delete_subs"] = task.get("subs") or []
                 ctrl["cancel"].set()
             self._save_locked()
-        if rel and not ctrl:
-            self._remove_part(base_dir, rel)
+        if do_remove and not ctrl:
+            if delete_final:
+                self._remove_output(base_dir, rel, task)
+            else:
+                self._remove_part(base_dir, rel)
 
     def file_path(self, task_id):
         with self.lock:
@@ -213,6 +218,29 @@ class TaskManager:
         except ValueError:
             return None
         return path if os.path.isfile(path) else None
+
+    def _remove_output(self, base_dir, rel, task):
+        try:
+            path = safe_join(base_dir, rel)
+        except ValueError:
+            return
+        targets = [path]
+        stem = os.path.splitext(path)[0]
+        for sub in task.get("subs") or []:
+            if isinstance(sub, dict) and sub.get("code"):
+                targets.append(stem + "." + str(sub["code"]) + ".vtt")
+        for target in targets:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+        self._remove_part(base_dir, rel)
+        parent = os.path.dirname(path)
+        if os.path.abspath(parent) != os.path.abspath(base_dir):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                pass
 
     def _remove_part(self, base_dir, rel):
         try:
@@ -376,8 +404,13 @@ class TaskManager:
                 with self.lock:
                     self.controls.pop(task_id, None)
                 if ctrl and ctrl.get("cancel").is_set() and ctrl.get("delete_rel"):
-                    self._remove_part(
-                        ctrl.get("delete_dir") or base_dir, ctrl["delete_rel"])
+                    delete_dir = ctrl.get("delete_dir") or base_dir
+                    if ctrl.get("delete_final"):
+                        self._remove_output(
+                            delete_dir, ctrl["delete_rel"],
+                            {"subs": ctrl.get("delete_subs") or []})
+                    else:
+                        self._remove_part(delete_dir, ctrl["delete_rel"])
 
     def stop(self):
         self.stop_event.set()
